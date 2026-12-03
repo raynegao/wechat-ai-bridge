@@ -1,0 +1,18 @@
+# 本机数据与产物 —— 绝不进仓库
+plain/
+plain_wecom/
+decrypted/
+work/
+media/
+send/
+all_keys.json
+wecom_keys.json
+send-audit.log
+.send.lock
+*.tar.gz
+*.db
+__pycache__/
+.DS_Store
+# 分架构二进制只留通用包
+bin/wechat-cli4x-arm64
+bin/wechat-cli4x-x86_64

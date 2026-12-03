@@ -1,0 +1,133 @@
+# 微信 → Codex / Claude 桥接（wechat-ai-bridge）
+
+目标：让本机 Codex CLI / Claude Code / DSH 通过 MCP 随时查询微信聊天记录（历史全量 + 几分钟内的增量），并可靠地发送消息（界面驱动，层层验证）。
+
+> 📖 **完整攻略见 [完整攻略.md](./完整攻略.md)**：原理、环境实测、六步全流程、使用示例、FAQ、安全与备选方案。README 只作工程说明。
+> 🧳 **换一台 Mac 安装 → [移植适配.md](./移植适配.md)**：`bash install.sh` 一键落地（编译/预编译 CLI、launchd 同步、权限、冒烟、接入配置），换微信版本用 `wechat-cli4x calibrate` 重新标定。
+
+## 本机现状（2026-12-02 更新）
+
+- 微信 **4.2.1** 运行中；读走本地解密库（launchd 每 30s 同步），发走 `~/tools/wechat-cli/wechat-cli4x` 界面驱动（截图+OCR+CGEvent，已适配 4.2.x 无辅助功能树的情况）
+- 数据目录：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_t8ba8p2nbmuj22_909a/db_storage/`
+- MCP 服务 15 个工具：读（list_chats / recent_messages / chat_history / search_messages / search_contacts / chat_media / get_media）、发（wechat_send_message）、状态兜底（wechat_status / wechat_read_screen）、企业微信（wecom_* 5 个）
+- 本机接入清单：`/Users/rayne/AI共享进度/工具/mcp清单.json` 的 `wechat` 条目（env 带 `WECHAT_CLI`）
+
+## 架构
+
+```
+微信加密库（db_storage/）
+   │  一次性：wcdb-key-tool 提 passphrase + 逐库派生密钥并解密
+   ▼
+~/wechat-ai-bridge/plain/*.db   ← 明文库（只在本机，勿进 git、勿外传）
+   │  launchd 守护每 30s 跑 sync.sh 刷新（用户域任务 300s 兜底）
+   ▼
+server.py（MCP stdio，零依赖）
+   │  Codex: ~/.codex/config.toml  [mcp_servers.wechat]
+   ▼  Claude: claude mcp add wechat -- python3 .../server.py
+Codex CLI / Claude Code
+```
+
+## 一次性准备（约 10 分钟）
+
+1. Xcode 命令行工具（本机已有）：`xcode-select --install`
+2. 下载密钥工具到 `tools/`：
+   `curl -L https://raw.githubusercontent.com/TANGandXue/wcdb-key-tool/main/wcdb_key_tool_macos.py -o ~/tools/wechat-ai-bridge/tools/wcdb_key_tool_macos.py`
+   （wcdb-key-tool：LLDB 断点 CCKeyDerivationPBKDF 抓 passphrase → 每个库用自己的 salt 做 PBKDF2-HMAC-SHA512(256000轮) 派生 32 字节密钥 → HMAC 校验 → AES-256-CBC 逐页解密成标准 SQLite）
+3. 重签微信（去掉 Hardened Runtime，让 lldb 能附加；不用关 SIP）：
+   `sudo codesign --force --deep --sign - /Applications/WeChat.app`
+4. 打开微信 → **退出登录 → 重新登录**（触发 passphrase 重新计算，断点才能命中；本地记录不会丢）
+5. 提取 + 解密：
+   `sudo python3 ~/tools/wechat-ai-bridge/tools/wcdb_key_tool_macos.py extract --decrypt`
+   passphrase 缓存在 `~/.wcdb-key-tool/`（权限 600）。解密输出位置以工具 `--help`/输出为准。
+6. 把解密出的明文库（`message_0.db`、`contact.db`、`session.db`）拷到 `~/wechat-ai-bridge/plain/`
+7. 验证：`printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_chats","arguments":{"limit":5}}}' | python3 ~/tools/wechat-ai-bridge/server.py`
+
+## 持续同步（每 5 分钟）
+
+```bash
+launchctl load ~/Library/LaunchAgents/com.wechat-bridge.sync.plist
+```
+
+- `sync.sh`：拷贝加密库（含 -wal）→ 解密 → 刷新 `plain/`
+- 刷新是原子替换（2026-11-30）：`sync.sh` / `sync-wecom.sh` 先在 `plain/`（`plain_wecom/`）同目录写临时文件 `<名>.db.tmp.<pid>`，WAL 合并和完整性校验都在临时文件上做，通过后 `mv -f` 覆盖，最后才写 `.updated`。读方只会看到完整的旧库或新库；校验失败且已有旧库时不替换。临时文件是没有 `-wal/-shm` 的 WAL 库，校验要用 `?mode=ro&immutable=1` 打开
+- 注意：解密只覆盖主库文件，`-wal` 里最新几条消息要等微信 checkpoint（一般几分钟内）；passphrase 已缓存后同步不需要 sudo、不需要微信在线
+- 停止：`launchctl unload ~/Library/LaunchAgents/com.wechat-bridge.sync.plist`
+
+## 注册 MCP
+
+**Codex**（`~/.codex/config.toml` 追加）：
+
+```toml
+[mcp_servers.wechat]
+command = "python3"
+args = ["/Users/rayne/tools/wechat-ai-bridge/server.py"]
+```
+
+**Claude Code**：
+
+```bash
+claude mcp add wechat -- python3 /Users/rayne/tools/wechat-ai-bridge/server.py
+```
+
+## 使用示例
+
+- 「看看最近和小高的聊天」
+- 「搜一下所有会话里提到『房租』的消息」
+- 「列出我最常聊的 10 个会话」
+- 「把和导师最近 30 条的聊天按时间列出来」
+
+## 维护与注意
+
+- 微信升级后解密失败 → 重跑「一次性准备」第 3/4/5 步（重签 + 重登 + 重提取）
+- `plain/` 是聊天记录明文 + 涉及解密密钥，不要放进 git、不要外传；想恢复微信原签名就重装微信覆盖
+- 提取的是你自己账号在自己机器上的数据；工具只在密钥计算瞬间读一次寄存器就 detach，不动微信行为
+- 想"秒级实时"需要 hook 微信进程（Frida/注入），维护成本高、每次微信升级都要跟，MCP 查询模式 + 5 分钟同步对 AI 助手日常足够
+
+## 备选工具（如主方案失效）
+
+| 工具 | 特点 |
+|---|---|
+| wechat-mac-export (github.com/rmqg/wechat-mac-export) | 4.1.11 验证过，断点 CommonCrypto 提每库密钥，导出 text/HTML/CSV；需临时关 SIP；仅 Apple Silicon |
+| wxkey + wechat-cli (github.com/r266-tech) | 影子微信路线，免关 SIP，持续管理 key；社区较新，未在本机验证 |
+| chatlog (github.com/sjzar/chatlog) | 自带 HTTP API + MCP + 新消息 webhook；但 4.1.x macOS 上内存扫描提 key 会失效，不建议首选 |
+
+## 验证记录
+
+- 2026-11-27 14:28：**实机全链路验证通过**。一次性提取成功（plain/ 三库明文：message_0.db 89MB、contact.db 4.1MB、session.db 732KB）；server.py 按微信 4.1.x 真实 WCDB 结构重写（每会话 `Msg_<md5>` 表、Name2Id 会话清单、real_sender_id=3=本人、群消息 wxid 前缀发言人、复合消息/撤回/系统消息标签、二进制内容兜底）；5 个 MCP 工具实机全部正确返回（list_chats 会话清单带备注显示名、recent_messages 跨会话合并流、chat_history 带 before 翻页、search_messages 全库检索、search_contacts 联系人检索），群/单聊发送方向判定已用真实会话交叉验证。
+
+## 低延迟同步架构（2026-11-27 15:05 最终版）
+
+实测延迟链：微信 checkpoint 节奏约 1-2 分钟 + 同步 0.8 秒。最终两层架构：
+
+1. **launchd 系统域任务（主通道）**：/Library/LaunchDaemons/com.wechat-bridge.sync.daemon.plist，root 身份每 30 秒全量同步（含 WAL 增量合并）。已获用户授予完全磁盘访问权限（/bin/bash），**独立于 DSH 会话运行**。日志 /tmp/wechat-sync-daemon.log。
+2. **懒同步（读取时兜底）**：server.py 在每次 MCP 工具调用前检查 plain/.updated，超过 20 秒（env `WECHAT_SYNC_MAX_AGE` 可调）自动跑 sync.sh。
+
+已退役：nohup 30 秒循环（依赖 DSH 会话）、DSH 定时任务（被 launchd 取代）。
+
+### WAL 增量合并（tools/decrypt_wal.py）
+
+微信加密 WAL 结构实测：32B 明文头 + 每帧固定 4120 字节（24B 明文帧头：pgno/db_size 大端 + 4096B 加密帧体，commit 帧也有帧体）。帧体 = SQLCipher4 页格式（密文4016+IV16+HMAC64）。合并时校验帧头 salt 与明文 db 头 WAL salt（24-32 字节），不同世代的残留帧自动跳过，绝不回退数据。已集成进 sync.sh：解密后对 message/contact/session 三库自动合并实时 wal 增量（微信尚未 checkpoint 的新页）。
+
+## 发送消息：wechat_send_message（2026-12-02 v3 整合版，DSH）
+
+微信 4.2.x 主窗口内容自绘、辅助功能树为空，读不到按钮，所以发送由 **wechat-cli4x** 驱动界面（`~/tools/wechat-cli/wechat-cli4x`，源码 `~/tools/wechat-cli/src/wx4x/main.swift`，Swift + `screencapture -l` 截图 + Vision OCR + CGEvent 键鼠）。server.py 通过环境变量 `WECHAT_CLI` 找到它（默认路径如上）。流程：
+
+1. 激活微信；截图定位主窗口（动态查窗口坐标，窗口移动也能跟上）。
+2. 点击搜索框 → Cmd+A → 粘贴收件人 keyword → 回车，OCR 校验右面板标题确实是目标（bigram 模糊匹配，容忍 OCR 错字）；标题不对就中止。
+3. 点击消息输入框（底部图标条上方，实测 y≈0.84）→ 粘贴正文 → OCR 校验文本确实进了输入框（没进就不按回车，安全中止）→ 回车发送。
+4. 截图校验消息区回显 + 恢复原剪贴板；最后轮询 `plain/message_0.db` 确认落库（`_verify_sent` + `_find_misdelivered` 防发错人）。
+
+安全约束（沿用 11-28 版）：
+
+- 收件人只接受精确匹配（username、备注、昵称、微信号之一完全相等）；同名、找不到、或搜索词会被别的好友/群名包含（首个结果可能不是目标）一律拒绝。
+- `dry_run=true` 只解析收件人、检查微信进程和主窗口，不碰界面。
+- 同一时间只允许一条发送（`.send.lock`）。每次发送在 `send-audit.log` 记时间、收件人、字数、结果，不记正文。
+- MCP 客户端的辅助功能权限和屏幕录制权限必须已授权（CGEvent 键鼠和截图都依赖它）。
+
+### 2026-12-02 现状与已知限制（DSH）
+
+- **真实发送已实机验证**：2026-12-02 17:31 成功把干净测试消息发到文件传输助手（回显+落库双重确认）；wechat4x CLI 阶段还有一次 17:21 带残留前缀的成功发送。
+- **与用户操作竞争时失败**：用户在微信里正打字/移动窗口时，CLI 的点击和 Cmd+V 会被用户动作打断，报 `header_verify_failed`。发送应在用户没在用微信/电脑时执行；失败后先用 `wechat_read_screen` 或 `chat_history` 核实是否真没发出，再决定重发（CLI 校验失败时不按回车，正文不会发出）。
+- 11-28 的 `SEND_UI_CALIBRATED` 锁已移除，JXA 发送实现（`WECHAT_SEND_JXA`）保留在 server.py 中但不再使用。
+- 界面参数在 `~/tools/wechat-cli/src/wx4x/main.swift` 顶部布局常量（搜索框、输入框、发送键、各区 OCR 阈值）。微信改版导致坐标失效时，用 `wechat-cli4x status --debug-ocr <聊天名>` 探测真实布局后改常量。
+- `wechat_read_screen`：OCR 实时读屏兜底（同步延迟/验证发送时用），会短暂激活微信窗口；`chat` 为空时读当前打开的会话。
