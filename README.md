@@ -3,7 +3,13 @@
 目标：让本机 Codex CLI / Claude Code / DSH 通过 MCP 随时查询微信聊天记录（历史全量 + 几分钟内的增量），并可靠地发送消息（界面驱动，层层验证）。
 
 > 📖 **完整攻略见 [完整攻略.md](./完整攻略.md)**：原理、环境实测、六步全流程、使用示例、FAQ、安全与备选方案。README 只作工程说明。
-> 🧳 **换一台 Mac 安装 → [移植适配.md](./移植适配.md)**：`bash install.sh` 一键落地（编译/预编译 CLI、launchd 同步、权限、冒烟、接入配置），换微信版本用 `wechat-cli4x calibrate` 重新标定。
+> 🧳 **换一台 Mac 安装 → [移植适配.md](./移植适配.md)**：`bash install.sh` 一键落地（编译/预编译 CLI、launchd 同步、权限、冒烟、自动注册 MCP 客户端），换微信版本用 `wechat-cli4x calibrate` 重新标定。
+> 📦 **GitHub 仓库：`raynegao/wechat-ai-bridge`**（私有）。别人安装：
+
+```bash
+git clone git@github.com:raynegao/wechat-ai-bridge.git
+cd wechat-ai-bridge && bash install.sh
+```
 
 ## 本机现状（2026-12-02 更新）
 
