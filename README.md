@@ -4,7 +4,7 @@
 
 > 📖 **完整攻略见 [完整攻略.md](./完整攻略.md)**：原理、环境实测、六步全流程、使用示例、FAQ、安全与备选方案。README 只作工程说明。
 > 🧳 **换一台 Mac 安装 → [移植适配.md](./移植适配.md)**：`bash install.sh` 一键落地（编译/预编译 CLI、launchd 同步、权限、冒烟、自动注册 MCP 客户端），换微信版本用 `wechat-cli4x calibrate` 重新标定。
-> 📦 **GitHub 仓库：`raynegao/wechat-ai-bridge`**（私有）。别人安装：
+> 📦 **GitHub 仓库：[`raynegao/wechat-ai-bridge`](https://github.com/raynegao/wechat-ai-bridge)**（公开）。别人安装：
 
 ```bash
 git clone git@github.com:raynegao/wechat-ai-bridge.git
