@@ -4,8 +4,9 @@
 # 在任意 macOS 上：装 CLI、装同步、注册到已装的 AI 客户端、查权限、冒烟、（可选）提取密钥。
 #
 # 用法：
+#   bash install.sh --full              # 新 Mac 历史查询与发送；可加 --history-dir "已有快照目录"
 #   bash install.sh --screen-only       # Codex 窗口只读，无需数据库、sudo 或后台任务
-#   bash install.sh                     # 原有完整模式
+#   bash install.sh                     # 同 --full，已有客户端和系统任务不变
 #   bash install.sh --prebuilt-cli      # 用自带通用二进制，不编译
 #   bash install.sh --no-sudo           # 不装 /Library/LaunchDaemons 30s 守护
 #   bash install.sh --with-key-extract  # 装完直接做一次性密钥提取（sudo+微信重登）
@@ -16,9 +17,20 @@
 # ============================================================
 set -uo pipefail
 
-NO_SUDO=0; SMOKE_ONLY=0; PREBUILT=0; DRY=0; WITH_KEY=0; SCREEN_ONLY=0
-for a in "$@"; do
+# A fresh clone with no options should take the portable full path.
+if [ "$#" = 0 ] || { [ "$#" = 1 ] && { [ "$1" = --dry-run ] || [ "$1" = --smoke ]; }; }; then
+  set -- --full "$@"
+fi
+
+NO_SUDO=0; SMOKE_ONLY=0; PREBUILT=0; DRY=0; WITH_KEY=0; SCREEN_ONLY=0; FULL=0
+HISTORY_DIR_MARKED=0; HISTORY_DIR=""
+while [ "$#" -gt 0 ]; do
+  a="$1"; shift
   case "$a" in
+    --full) FULL=1 ;;
+    --history-dir)
+      [ "$#" -gt 0 ] && [ -n "$1" ] && [[ "$1" != --* ]] || { echo "--history-dir 需要目录路径" >&2; exit 2; }
+      HISTORY_DIR_MARKED=1; HISTORY_DIR="$1"; shift ;;
     --screen-only) SCREEN_ONLY=1 ;;
     --no-sudo) NO_SUDO=1 ;;
     --smoke) SMOKE_ONLY=1 ;;
@@ -29,6 +41,9 @@ for a in "$@"; do
     *) echo "未知选项 $a，请查看 bash install.sh --help" >&2; exit 2 ;;
   esac
 done
+if [ "$HISTORY_DIR_MARKED" = 1 ] && [ "$FULL" = 0 ]; then
+  echo "--history-dir 仅用于 --full" >&2; exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRIDGE="$SCRIPT_DIR"
@@ -49,14 +64,17 @@ fail() { printf '\033[1;31m[install]\033[0m %s\n' "$*"; }
 dry()  { [ "$DRY" = 1 ] && { printf '  \033[2m[dry-run]\033[0m %s\n' "$*"; return 0; } || return 1; }
 sys()  { dry "会执行：$*" || "$@"; }
 
-# Keep this path separate from the full install, including all permission probes.
-if [ "$SCREEN_ONLY" = 1 ]; then
-  [ "$WITH_KEY" = 0 ] || { fail "--screen-only 不能搭配 --with-key-extract"; exit 2; }
-  [ "$(uname -s)" = Darwin ] || { fail "窗口只读模式需要 macOS 13 或以上"; exit 1; }
+# Both portable modes return before any legacy permission probes or launchd setup.
+if [ "$SCREEN_ONLY" = 1 ] || [ "$FULL" = 1 ]; then
+  [ "$((SCREEN_ONLY + FULL))" = 1 ] && [ "$WITH_KEY" = 0 ] || { fail "安装模式冲突，请只选一种"; exit 2; }
+  [ "$(uname -s)" = Darwin ] || { fail "需要 macOS 13 或以上"; exit 1; }
   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || { fail "请使用 macOS 13 或以上"; exit 1; }
   "$PY3" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
     fail "请先安装 Python 3.9 或以上，并确认 python3 --version 可用"; exit 1;
   }
+  if [ "$FULL" = 1 ]; then
+    exec "$PY3" -IB "$BRIDGE/tools/install_screen.py" "$DRY" "$SMOKE_ONLY" full "$HISTORY_DIR"
+  fi
   exec "$PY3" -IB "$BRIDGE/tools/install_screen.py" "$DRY" "$SMOKE_ONLY"
 fi
 

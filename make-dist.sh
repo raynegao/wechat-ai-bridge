@@ -47,24 +47,20 @@ cp "$BRIDGE/bin/wechat-cli4x" "$OUT/wechat-bridge/bin/wechat-cli4x" 2>/dev/null 
 cat > "$OUT/wechat-bridge/安装说明.txt" << 'DOC'
 微信 AI 桥接 — 安装说明
 ========================
-解压后进入 wechat-bridge 目录。第一次使用 Codex 可安装窗口只读模式。
+解压后进入 wechat-bridge 目录。需要查询历史并发送时运行
+
+     bash install.sh --full
+
+可在 README.md 开头复制给 Agent 安装完整模式的指令，按步骤分别验证历史来源和发送条件。
+只需要读当前窗口时运行
 
      bash install.sh --screen-only
 
 验证与排障见 README.md。窗口模式不需要下面的完整模式步骤。
 
-完整模式
---------
-
-     bash install.sh
-
-   可选参数：
-     --prebuilt-cli   直接使用自带通用二进制（不编译）
-     --no-sudo        跳过 30s 系统域同步守护（降级为 300s）
-     --with-key-extract  安装时顺便做一次性密钥提取（需 sudo，会引导微信重登一次）
-     --dry-run        只检查不落盘（看看会做什么）
-
-历史查询需要本机可用的聊天库。加载工具后仍需验证实际查询。
+仅核查服务握手可以加 --dry-run 或 --smoke，不会发消息。
+已有可读快照时，可以给 --full 加 --history-dir 和本人选定的目录。
+加载工具、查询历史和实际发送需要分别验证。
 
 详细文档：移植适配.md
 DOC

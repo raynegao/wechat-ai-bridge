@@ -14,14 +14,15 @@ message_content 实为 zstd 压缩数据（魔数 28 b5 2f fd），解压后是 
 或纯文本。local_type >= 2^31 的复合消息 = (appmsg_type << 28) | 49；
 local_type == 1 的文本消息同样可能被 zstd 压缩。
 """
-import argparse, hashlib, html, json, os, re, sqlite3, subprocess, sys, time
+import argparse, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time
 from datetime import datetime
 
 try:
     import zstandard as _zstd_mod
 except Exception:
     _zstd_mod = None
-ZSTD_CLI = "/opt/homebrew/bin/zstd"
+ZSTD_CLI = shutil.which("zstd") or next(
+    (p for p in ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd") if os.access(p, os.X_OK)), "")
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
@@ -37,6 +38,8 @@ INSTALLED_CLI = os.path.expanduser("~/tools/wechat-cli/wechat-cli4x")
 WECHAT_CLI = os.environ.get("WECHAT_CLI") or (
     INSTALLED_CLI if os.path.isfile(INSTALLED_CLI) else BUNDLED_CLI)
 SCREEN_ONLY = False
+PORTABLE = None
+PORTABLE_TOOLS = None
 
 SELF_SENDER_ID = 3   # 实测: 微信 4.1.x real_sender_id=3 恒为本人
 SYS_SENDER_ID = 9    # 系统/撤回消息
@@ -1730,6 +1733,8 @@ def _call_tool(name, args, store, wecom=None):
 # ---------------------------------------------------------------- main
 
 def call_tool(name, args):
+    if PORTABLE is not None:
+        return PORTABLE.call(name, args)
     if not isinstance(name, str) or name not in (SCREEN_NAMES if SCREEN_ONLY else TOOL_NAMES):
         return {"error": "当前模式不提供该工具。"}
     if not isinstance(args, dict):
@@ -1762,11 +1767,12 @@ def handle(req):
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "wechat-bridge", "version": "3.1.0"}}}
+            "serverInfo": {"name": "wechat-bridge", "version": "3.2.0"}}}
     if method == "notifications/initialized":
         return None
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": SCREEN_TOOLS if SCREEN_ONLY else TOOLS}}
+        listing = PORTABLE_TOOLS if PORTABLE is not None else (SCREEN_TOOLS if SCREEN_ONLY else TOOLS)
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": listing}}
     if method == "tools/call":
         params = req.get("params")
         if not isinstance(params, dict):
@@ -1781,10 +1787,29 @@ def handle(req):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}}
 
 def main():
-    global SCREEN_ONLY, WECHAT_CLI
+    global SCREEN_ONLY, WECHAT_CLI, PORTABLE, PORTABLE_TOOLS
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--screen-only", action="store_true", help="只检查微信状态并读取当前可见会话")
-    SCREEN_ONLY = parser.parse_args().screen_only
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--screen-only", action="store_true", help="只检查微信状态并读取当前可见会话")
+    group.add_argument("--full", action="store_true", help="微信界面历史、确认发送与已有可读快照")
+    options = parser.parse_args()
+    SCREEN_ONLY = options.screen_only
+    if options.full:
+        sys.path.insert(0, BRIDGE_DIR)  # -I excludes the script directory.
+        from full_mode import FullMode, TOOLS as portable_tools
+        from history_source import decode_frame
+        def snapshot_text(raw, kind, needle):
+            # Search the entire decoded text, even if the display excerpt is truncated.
+            if isinstance(raw, bytes) and ZSTD_MAGIC in raw:
+                raw = decode_frame(raw)
+                if raw is None:
+                    return "[未解码的压缩消息]", not needle, False
+            text = _as_text(raw)
+            excerpt = clean_content(text, kind)
+            match = not needle or needle in text.casefold() or needle in excerpt.casefold()
+            return excerpt, match, True
+        PORTABLE = FullMode(BUNDLED_CLI, snapshot_text)
+        PORTABLE_TOOLS = portable_tools
     if SCREEN_ONLY:
         # Bypass existing installations and their user-specific paths.
         WECHAT_CLI = BUNDLED_CLI

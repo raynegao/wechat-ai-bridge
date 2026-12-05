@@ -472,6 +472,10 @@ func cmdRead(chat: String?, limit: Int) {
     if let c = chat, !headerMatches(header, c) {
         out(["error": "header_verify_failed"]); return
     }
+    out(["chat": chat ?? header, "messages": Array(visibleMessages(lines).suffix(max(1, limit)))])
+}
+
+func visibleMessages(_ lines: [Line]) -> [[String: String]] {
     let ls = lines.filter {
         L.msgZoneX.contains($0.x) && $0.y > L.inputZoneY.upperBound && $0.y < L.headerZoneY.lowerBound
     }
@@ -486,7 +490,7 @@ func cmdRead(chat: String?, limit: Int) {
     }
     if !cur.isEmpty { rows.append(cur) }
     var msgs: [[String: String]] = []
-    for row in rows.suffix(max(1, limit)) {
+    for row in rows {
         let s = row.sorted { $0.x < $1.x }
         guard let first = s.first else { continue }
         if s.count > 1, first.text.hasSuffix("：") || first.text.hasSuffix(":") {
@@ -496,7 +500,7 @@ func cmdRead(chat: String?, limit: Int) {
             msgs.append(["text": s.map(\.text).joined(separator: " ")])
         }
     }
-    out(["chat": chat ?? header, "messages": msgs])
+    return msgs
 }
 
 func cmdSend(chat: String, text: String, requestId: String?) {
@@ -571,6 +575,263 @@ func cmdSend(chat: String, text: String, requestId: String?) {
     out(["result": result, "detail": detail, "request_id": requestId ?? ""])
 }
 
+// MARK: - Portable UI commands. Inputs come over stdin and only the chosen chat is read.
+
+typealias Reply = [String: Any]
+struct UIProblem: Error {
+    let code: String
+    init(_ code: String) { self.code = code }
+}
+
+func strictText(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+}
+
+func checkedFrame(_ win: Win, chat: String) throws -> [Line] {
+    guard let current = wechatWindows().first, current.id == win.id,
+          current.bounds == win.bounds else { throw UIProblem("window_changed") }
+    guard let cg = screenshot(win) else { throw UIProblem(captureError(win)) }
+    let lines = ocr(cg)
+    guard !lines.isEmpty else { throw UIProblem(win.sharingDisabled ? captureError(win) : "no_visible_text") }
+    guard hasSearchBox(lines) else { throw UIProblem("logged_out_or_not_on_chats_tab") }
+    guard strictText(headerText(lines)) == strictText(chat) else { throw UIProblem("open_exact_chat") }
+    return lines
+}
+
+func requireFront(_ app: NSRunningApplication, _ win: Win, at point: CGPoint? = nil) throws {
+    let point = point ?? CGPoint(x: win.bounds.midX, y: win.bounds.midY)
+    guard app.isActive, let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                                kCGNullWindowID) as? [[String: Any]],
+          let front = windows.first(where: { info in
+              guard (info[kCGWindowLayer as String] as? Int) == 0,
+                    (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                    let b = info[kCGWindowBounds as String] as? [String:CGFloat],
+                    let x=b["X"], let y=b["Y"], let w=b["Width"], let h=b["Height"]
+              else { return false }
+              return CGRect(x:x, y:y, width:w, height:h).contains(point)
+          }),
+          (front[kCGWindowNumber as String] as? CGWindowID) == win.id else {
+        throw UIProblem("wechat_not_frontmost")
+    }
+}
+
+func bringFront(_ app: NSRunningApplication) throws {
+    if app.isActive { return }
+    if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: app) }
+    guard let url = app.bundleURL else { throw UIProblem("wechat_not_frontmost") }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    config.createsNewApplicationInstance = false
+    NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+    let deadline = Date(timeIntervalSinceNow: 1.5)
+    while !app.isActive && Date() < deadline { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    guard app.isActive else { throw UIProblem("wechat_not_frontmost") }
+}
+
+func targetKey(_ app: NSRunningApplication, _ win: Win, _ code: CGKeyCode, _ flags: CGEventFlags = []) throws {
+    try requireFront(app, win)
+    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+    else { throw UIProblem("event_unavailable") }
+    for e in [down, up] {
+        e.flags = flags
+        e.postToPid(app.processIdentifier)
+    }
+}
+
+func targetClick(_ app: NSRunningApplication, _ win: Win, _ point: CGPoint) throws {
+    try requireFront(app, win, at: point)
+    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point,
+                             mouseButton: .left), let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                             mouseCursorPosition: point, mouseButton: .left) else { throw UIProblem("event_unavailable") }
+    // Route pointer events through WindowServer for window-local hit testing.
+    down.post(tap: .cghidEventTap); wait(45); up.post(tap: .cghidEventTap)
+}
+
+// Use a unique, visible conversation row only. Never press Return in global search.
+func ensureChat(_ app: NSRunningApplication, _ win: Win, _ chat: String, maySelect: Bool) throws {
+    do { _ = try checkedFrame(win, chat: chat); return }
+    catch let problem as UIProblem {
+        if problem.code != "open_exact_chat" || !maySelect { throw problem }
+    }
+    guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
+    try bringFront(app)
+    guard let fresh = wechatWindows().first, fresh.id == win.id, fresh.bounds == win.bounds,
+          let cg = screenshot(win) else { throw UIProblem("window_changed") }
+    let lines = ocr(cg)
+    let target = strictText(chat)
+    guard hasSearchBox(lines), listRows(lines).filter({ strictText($0["name"] ?? "") == target }).count == 1
+    else { throw UIProblem("open_exact_chat") }
+    let matching = lines.filter { L.listZoneX.contains($0.x) && $0.x < L.timeMinX &&
+        L.listZoneY.contains($0.y) && strictText($0.text) == target }
+    guard matching.count == 1, let row = matching.first else { throw UIProblem("open_exact_chat") }
+    try targetClick(app, win, screenPoint(win, nx: row.x + row.w / 2, nyTop: 1 - row.centerNY))
+    wait(450)
+    _ = try checkedFrame(win, chat: chat)
+}
+
+// An overlap between two viewports is not a second message. Keep repetitions within a viewport.
+func newRows(_ older: [[String:String]], before newer: [[String:String]]) -> [[String:String]] {
+    var overlap = min(older.count, newer.count)
+    while overlap > 0 && !older.suffix(overlap).elementsEqual(newer.prefix(overlap)) { overlap -= 1 }
+    return Array(older.dropLast(overlap))
+}
+
+func scanHistory(_ pages: Int, _ limit: Int, _ query: String,
+                 frame: () throws -> [Line], earlier: () throws -> Void) throws -> Reply {
+    var messages: [[String:String]] = [], previous: [[String:String]] = []
+    var visited = 0, stop = "page_limit"
+    for p in 0..<pages {
+        do {
+            if p > 0 { try earlier() }
+            var current = visibleMessages(try frame())
+            if p > 0 && current == previous { wait(400); current = visibleMessages(try frame()) }
+            if p > 0 && current == previous { stop = "no_further_movement"; break }
+            let fresh = p == 0 ? current : newRows(current, before: previous)
+            visited += 1
+            previous = current
+            let hits = fresh.filter { query.isEmpty || ($0["text"] ?? "").localizedCaseInsensitiveContains(query) }
+            messages = hits + messages
+            if messages.count >= limit { stop = "result_limit"; break }
+        } catch let error as UIProblem {
+            if visited == 0 { throw error }
+            stop = error.code
+            break
+        }
+    }
+    return ["source": "ui", "pages_read": visited, "stop_reason": stop,
+            "coverage": "scanned_viewports_only", "messages": Array(messages.suffix(limit))]
+}
+
+func approveSend(_ chat: String, _ text: String) -> Bool {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = "发送一条微信消息？"
+    alert.informativeText = "请核对当前会话为「" + chat + "」，输入框没有附件或旧草稿。正文如下。"
+    let scroller = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: 130))
+    let view = NSTextView(frame: scroller.bounds)
+    view.isEditable = false
+    view.string = text
+    view.autoresizingMask = [.width]
+    scroller.hasVerticalScroller = true
+    scroller.documentView = view
+    alert.accessoryView = scroller
+    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "发送").keyEquivalent = ""
+    let timer = Timer(timeInterval: 35, repeats: false) { _ in NSApp.abortModal() }
+    RunLoop.main.add(timer, forMode: .common)
+    defer { timer.invalidate(); alert.window.orderOut(nil) }
+    return alert.runModal() == .alertSecondButtonReturn
+}
+
+func portableSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
+                  _ text: String, dry: Bool) throws -> Reply {
+    func usable() throws -> [Line] {
+        let lines = try checkedFrame(win, chat: chat)
+        guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
+        guard inputAreaText(lines).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw UIProblem("existing_draft")
+        }
+        return lines
+    }
+    try ensureChat(app, win, chat, maySelect: !dry)
+    _ = try usable()
+    if dry { return ["state": "preflight_ready", "dry_run": true, "sent": false] }
+    guard approveSend(chat, text) else { return ["state": "cancelled", "sent": false] }
+    try bringFront(app)
+    let before = try usable()
+    let point = screenPoint(win, nx: L.inputBox.x, nyTop: L.inputBox.yTop)
+    try targetClick(app, win, point)
+    wait(200)
+    _ = try usable()
+    // If focus or OCR fails after paste, leave the draft for inspection. Never select-all/delete it.
+    let clip = Clip()
+    clip.save(); clip.set(text)
+    let version = NSPasteboard.general.changeCount
+    defer { if NSPasteboard.general.changeCount == version { clip.restore() } }
+    try targetKey(app, win, 9, .maskCommand)
+    wait(350)
+    let pasted = try checkedFrame(win, chat: chat)
+    guard inputAreaText(pasted).precomposedStringWithCanonicalMapping == text.precomposedStringWithCanonicalMapping
+    else { throw UIProblem("draft_not_verified") }
+    try targetKey(app, win, 36)
+    wait(850)
+    // After Return the outcome may be unknown. No retry, even on loss of focus or capture failure.
+    let oldCount = visibleMessages(before).filter { $0["text"] == text }.count
+    if let after = try? checkedFrame(win, chat: chat), inputAreaText(after).isEmpty,
+       visibleMessages(after).filter({ $0["text"] == text }).count > oldCount {
+        return ["state": "local_echo_confirmed", "sent": true, "delivery_verified": false]
+    }
+    return ["state": "send_outcome_unknown", "sent": NSNull(), "retry": false]
+}
+
+func portableCommand(_ payload: Reply) throws -> Reply {
+    let action = payload["action"] as? String ?? ""
+    guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
+    guard let win = wechatWindows().first else { throw UIProblem("no_window") }
+    if action == "status" {
+        let state: String
+        if let cg = screenshot(win) {
+            let lines = ocr(cg)
+            state = lines.isEmpty ? (win.sharingDisabled ? captureError(win) : "no_visible_text") :
+                (hasSearchBox(lines) ? "ready" : "logged_out_or_not_on_chats_tab")
+        } else { state = captureError(win) }
+        return ["state": state, "accessibility": AXIsProcessTrusted()]
+    }
+    let limit = max(1, min(100, payload["limit"] as? Int ?? 30))
+    if action == "read" {
+        guard let cg = screenshot(win) else { throw UIProblem(captureError(win)) }
+        let lines = ocr(cg), title = headerText(lines)
+        guard hasSearchBox(lines), !title.isEmpty else { throw UIProblem("no_open_chat") }
+        return ["source": "ui", "chat": title, "messages": Array(visibleMessages(lines).suffix(limit))]
+    }
+    let chat = payload["chat"] as? String ?? ""
+    guard !chat.isEmpty else { throw UIProblem("ui_requires_chat") }
+    if action == "history" {
+        let pages = min(12, max(1, payload["pages"] as? Int ?? 4))
+        let query = payload["query"] as? String ?? ""
+        try ensureChat(app, win, chat, maySelect: true)
+        // First page is passive. Additional pages scroll the verified WeChat window only.
+        var begun = false
+        var result = try scanHistory(pages, limit, query, frame: { try checkedFrame(win, chat: chat) }, earlier: {
+            guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
+            if !begun { try bringFront(app); begun = true }
+            _ = try checkedFrame(win, chat: chat)
+            let point = screenPoint(win, nx: 0.70, nyTop: 0.44)
+            try requireFront(app, win, at: point)
+            guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
+                                     mouseButton: .left) else { throw UIProblem("event_unavailable") }
+            move.post(tap: .cghidEventTap); wait(60)
+            try requireFront(app, win, at: point)
+            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                  wheel1: Int32(win.bounds.height * 0.46), wheel2: 0, wheel3: 0)
+            else { throw UIProblem("event_unavailable") }
+            e.location = point
+            e.post(tap: .cghidEventTap)
+            wait(450)
+        })
+        result["chat"] = chat
+        return result
+    }
+    if action == "send", let text = payload["text"] as? String, !text.isEmpty && text.count <= 4000 {
+        return try portableSend(app, win, chat, text, dry: payload["dry_run"] as? Bool ?? true)
+    }
+    throw UIProblem("invalid_portable_request")
+}
+
+func cmdPortable() {
+    do {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard data.count <= 65536, let payload = try JSONSerialization.jsonObject(with: data) as? Reply
+        else { throw UIProblem("invalid_portable_request") }
+        out(try portableCommand(payload))
+    } catch let e as UIProblem {
+        out(["state": e.code, "error": e.code, "sent": false])
+    } catch { out(["error": "invalid_portable_request"]) }
+}
+
 // MARK: - arg parsing
 
 let args = CommandLine.arguments
@@ -620,6 +881,8 @@ func cmdCalibrate() {
 }
 
 switch cmd {
+case "portable":
+    cmdPortable()
 case "status":
     cmdStatus()
 case "calibrate":

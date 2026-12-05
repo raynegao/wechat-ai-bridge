@@ -1,9 +1,10 @@
-"""Codex setup for the window-only MCP. Never starts the full installer."""
+"""Register a portable Codex profile. These paths never start a sync daemon."""
 
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -48,8 +49,8 @@ def check_server():
     hello, listing = [json.loads(line) for line in res.stdout.splitlines()]
     names = [t["name"] for t in listing["result"]["tools"]]
     if hello["result"]["serverInfo"]["name"] != "wechat-bridge" or sorted(names) != sorted(TOOLS):
-        raise ValueError("本地 MCP 未返回预期的两个只读工具，已停止安装。")
-    print("本地 MCP 已列出 wechat_status 和 wechat_read_screen。尚未检查窗口或读取文字。")
+        raise ValueError("本地 MCP 工具列表与当前模式不符，已停止安装。")
+    print(f"{NAME} 已列出预期的 {len(TOOLS)} 个工具。尚未验证读取或发送。")
 
 
 def register(cli):
@@ -61,7 +62,7 @@ def register(cli):
     if info.returncode != 0:
         # Don't overwrite a pre-existing entry when Codex cannot read its config.
         if f"No MCP server named '{NAME}' found" not in info.stderr:
-            raise ValueError("无法读取 Codex 配置，未写入。请先检查 codex mcp get wechat_screen。")
+            raise ValueError(f"无法读取 Codex 配置，未写入。请先检查 codex mcp get {NAME}。")
         subprocess.run([cli, "mcp", "add", NAME, "--", *COMMAND],
                        capture_output=True, text=True, timeout=20, check=True)
         info = get()
@@ -72,12 +73,21 @@ def register(cli):
             or transport.get("command") != COMMAND[0] or transport.get("args") != COMMAND[1:]
             or (cfg.get("enabled_tools") is not None and not TOOLS.issubset(cfg["enabled_tools"]))
             or TOOLS.intersection(cfg.get("disabled_tools") or [])):
-        raise ValueError("已有 wechat_screen 的路径或工具权限不匹配。未覆盖，请核对该条目。")
-    print("已核对 Codex 的 wechat_screen 条目。原 wechat 配置保持不变。")
-    print("重启 Codex 后，请打开微信会话，先检查 wechat_status，再按需读取当前窗口。")
+        raise ValueError(f"已有 {NAME} 的路径或工具权限不匹配。未覆盖，请核对该条目。")
+    print(f"已核对 Codex 的 {NAME} 条目。其他 MCP 保持不变。")
+    print("重启 Codex 后，请打开微信会话并检查 wechat_status。")
 
 
-def main(dry, smoke):
+def main(dry, smoke, full=False, history_dir=None):
+    global NAME, COMMAND, TOOLS
+    if full:
+        sys.path.insert(0, str(ROOT))
+        from full_mode import SCHEMAS
+        from history_source import Snapshot, remember
+        NAME, COMMAND, TOOLS = "wechat_full", [*COMMAND[:-1], "--full"], set(SCHEMAS)
+        if history_dir:
+            with Snapshot(history_dir) as db:
+                print(f"已验证指定的本机快照格式，共 {len(db.parts)} 个消息分库。")
     check_server()
     if dry or smoke:
         print("仅检查，未写配置。")
@@ -87,17 +97,29 @@ def main(dry, smoke):
     if not cli:
         print("未找到 Codex CLI，未自动注册。可将下面的条目合并到 Codex 的 config.toml。")
         print_config()
+        if full and history_dir:
+            print("未保存本次快照选择。手动注册后可用 tools/install_screen.py --bind-history 绑定。")
         return 1
     try:
         register(cli)
     except (OSError, ValueError, subprocess.SubprocessError):
         print_config()
         raise
+    if full and history_dir:
+        remember(history_dir)
+        print("已记录快照路径。未复制聊天库。")
     return 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1] == "1", sys.argv[2] == "1"))
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        if sys.argv[1:2] == ["--bind-history"] and len(sys.argv) == 3:
+            sys.path.insert(0, str(ROOT))
+            from history_source import remember
+            remember(sys.argv[2])
+            print("已验证并绑定选定的本机快照。")
+        else:
+            sys.exit(main(sys.argv[1] == "1", sys.argv[2] == "1",
+                          sys.argv[3:4] == ["full"], sys.argv[4] if len(sys.argv) > 4 else None))
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
         sys.exit(f"安装未验证完成。{exc}")

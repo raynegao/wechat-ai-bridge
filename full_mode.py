@@ -1,0 +1,161 @@
+"""Portable MCP for WeChat's visible UI and owner-selected SQLite snapshots."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+
+from history_source import Snapshot, config_dir, configured
+
+
+def tool(name, description, properties=None, required=(), read=True):
+    schema = {"type": "object", "properties": properties or {}, "additionalProperties": False}
+    if required:
+        schema["required"] = list(required)
+    return {"name": name, "description": description, "inputSchema": schema,
+            "annotations": {"readOnlyHint": read, "destructiveHint": False}}
+
+
+STRING = {"type": "string", "minLength": 1, "maxLength": 200}
+LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
+HISTORY = {"chat": STRING, "limit": LIMIT, "pages": {"type": "integer", "minimum": 1, "maximum": 12},
+           "source": {"type": "string", "enum": ["auto", "ui", "snapshot"], "default": "auto"},
+           "since": {"type": "integer", "description": "仅快照，从该 Unix 秒开始（含）"},
+           "before": {"type": "integer", "description": "仅快照，早于该 Unix 秒"}}
+TOOLS = [
+    tool("wechat_status", "分开检查窗口、辅助功能权限及本人选择的可读快照。"),
+    tool("wechat_read_screen", "识别用户已打开的会话中可见的文字。", {"limit": LIMIT}),
+    tool("chat_history", "默认在微信当前指定会话向上翻页读历史。快照可按时间读取。", HISTORY, ["chat"]),
+    tool("search_messages", "按关键词检索，指定会话时优先查微信界面。跨会话检索使用本人绑定的快照。",
+         {**HISTORY, "query": STRING}, ["query"]),
+    tool("list_chats", "列出已授权快照中的会话。未配置快照时无法枚举所有会话。", {"limit": LIMIT}),
+    tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。可选择左栏唯一同名的可见会话。默认只在当前会话预检。"
+         "实际发送会在本机显示收件人和全文供机主确认。结果未知时不要自动重发。",
+         {"to": STRING, "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "dry_run": {"type": "boolean", "default": True}}, ["to", "text"], read=False),
+]
+SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
+HINTS = {
+    "screen_permission_missing": "给启动 MCP 的应用开屏幕录制权限，退出并重开。",
+    "window_capture_blocked": "微信窗口不允许截图。可查询已绑定的快照，无法核对收件人时不自动发送。",
+    "accessibility_missing": "给启动 MCP 的应用开辅助功能权限；不用授权完全磁盘访问。",
+    "open_exact_chat": "请在微信手动打开目标并使用完整、唯一的会话标题。",
+    "wechat_not_frontmost": "请将目标微信聊天窗口置于前台，操作期间不要切换窗口。",
+    "existing_draft": "已保留当前草稿。请本人处理后再发送。",
+    "draft_not_verified": "未按发送键。请本人检查输入框中可能留下的草稿。",
+    "send_outcome_unknown": "发送结果未知。请先在微信里查看，不要自动重发。",
+    "snapshot_not_configured": "尚未绑定本人选定的可读快照。可指定 chat，在微信界面逐页查找。",
+}
+
+
+def validate(name, args):
+    schema = SCHEMAS.get(name) if isinstance(name, str) else None
+    if not schema or not isinstance(args, dict):
+        raise ValueError("unknown_tool_or_invalid_arguments")
+    props = schema["properties"]
+    if args.keys() - props.keys() or set(schema.get("required", ())) - args.keys():
+        raise ValueError("unexpected_or_missing_argument")
+    for k, v in args.items():
+        s = props[k]
+        if s["type"] == "integer" and (type(v) is not int or
+                not s.get("minimum", -(2**63)) <= v <= s.get("maximum", 2**63 - 1)):
+            raise ValueError("invalid_" + k)
+        if s["type"] == "boolean" and type(v) is not bool:
+            raise ValueError("invalid_" + k)
+        if s["type"] == "string" and (not isinstance(v, str) or not v.strip() or
+                len(v) > s.get("maxLength", 4000) or "\0" in v or ("enum" in s and v not in s["enum"])):
+            raise ValueError("invalid_" + k)
+
+
+@contextmanager
+def ui_lock():
+    path = config_dir()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path / "ui.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("wechat_ui_busy")
+        yield
+
+
+def snapshot_status():
+    try:
+        root = configured()
+        if root is None:
+            return {"state": "not_configured"}
+        with Snapshot(root) as db:
+            return {"state": "ready", "shards": len(db.parts)}
+    except (ValueError, OSError, KeyError, sqlite3.Error) as e:
+        return {"state": "unavailable", "error": str(e)}
+
+
+class FullMode:
+    def __init__(self, cli, decode):
+        self.cli = cli
+        self.decode = decode
+
+    def native(self, payload):
+        # Keep messages and contact names off the process command line and stderr.
+        submitting = payload.get("action") == "send" and not payload.get("dry_run", True)
+        try:
+            proc = subprocess.run([self.cli, "portable"], input=json.dumps(payload),
+                                  capture_output=True, text=True, timeout=115)
+            result = json.loads(proc.stdout) if proc.returncode == 0 else None
+            if not isinstance(result, dict):
+                raise ValueError()
+            hint = HINTS.get(result.get("error") or result.get("stop_reason") or result.get("state"))
+            if hint:
+                result["hint"] = hint
+            return result
+        except (subprocess.TimeoutExpired, ValueError, OSError):
+            if submitting:
+                return {"error": "send_outcome_unknown", "sent": None, "retry": False}
+            return {"error": "window_tool_unavailable"}
+
+    def call(self, name, args):
+        try:
+            validate(name, args)
+            limit = args.get("limit", 30)
+            if name == "wechat_status":
+                return {"mode": "full", "ui": self.native({"action": "status"}),
+                        "snapshot": snapshot_status()}
+            if name == "wechat_send_message":
+                with ui_lock():
+                    return self.native({"action": "send", "chat": args["to"], "text": args["text"],
+                                        "dry_run": args.get("dry_run", True)})
+            if name == "wechat_read_screen":
+                with ui_lock():
+                    return self.native({"action": "read", "limit": min(50, limit)})
+            def snapshot():
+                with Snapshot(configured()) as db:
+                    return db.query(name, args.get("chat"), args.get("query"), limit,
+                                    args.get("since"), args.get("before"), self.decode)
+            source = args.get("source", "auto")
+            if name == "list_chats" or source == "snapshot" or (
+                    source == "auto" and ("since" in args or "before" in args or not args.get("chat"))):
+                if "pages" in args:
+                    raise ValueError("pages_only_for_ui")
+                return snapshot()
+            if not args.get("chat"):
+                return {"error": "ui_requires_chat", "hint": "请打开目标会话并指定其标题。跨会话检索可显式选择 snapshot。"}
+            if "before" in args or "since" in args:
+                raise ValueError("time_range_only_for_snapshot")
+            with ui_lock():
+                ui = self.native({"action": "history", "chat": args["chat"], "limit": limit,
+                                  "pages": args.get("pages", 4), "query": args.get("query", "")})
+            if source == "auto" and ("error" in ui or not ui.get("messages")):
+                try:
+                    if configured() is not None:
+                        result = snapshot()
+                        result["ui_attempt"] = {k: ui[k] for k in ("error", "pages_read", "stop_reason") if k in ui}
+                        return result
+                except (ValueError, OSError, KeyError, sqlite3.Error) as e:
+                    ui["snapshot_error"] = str(e)
+            return ui
+        except (ValueError, OSError, KeyError, sqlite3.Error) as e:
+            code = str(e)
+            return {"error": code, **({"hint": HINTS[code]} if code in HINTS else {})}
