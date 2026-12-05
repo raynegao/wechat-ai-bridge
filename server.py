@@ -14,7 +14,7 @@ message_content 实为 zstd 压缩数据（魔数 28 b5 2f fd），解压后是 
 或纯文本。local_type >= 2^31 的复合消息 = (appmsg_type << 28) | 49；
 local_type == 1 的文本消息同样可能被 zstd 压缩。
 """
-import hashlib, html, json, os, re, sqlite3, subprocess, sys, time
+import argparse, hashlib, html, json, os, re, sqlite3, subprocess, sys, time
 from datetime import datetime
 
 try:
@@ -32,7 +32,11 @@ SYNC_MAX_AGE = int(os.environ.get("WECHAT_SYNC_MAX_AGE", "20"))
 SYNC_TIMEOUT = int(os.environ.get("WECHAT_SYNC_TIMEOUT", "150"))
 # 整合版（2026-12-02）：发送走 wechat-cli4x（截图+OCR+CGEvent 驱动微信 4.2.x），
 # 读消息仍走本文件的原库直读。wechat-cli4x 源码在 ~/tools/wechat-cli/src/wx4x/main.swift。
-WECHAT_CLI = os.environ.get("WECHAT_CLI", os.path.expanduser("~/tools/wechat-cli/wechat-cli4x"))
+BUNDLED_CLI = os.path.join(BRIDGE_DIR, "bin", "wechat-cli4x")
+INSTALLED_CLI = os.path.expanduser("~/tools/wechat-cli/wechat-cli4x")
+WECHAT_CLI = os.environ.get("WECHAT_CLI") or (
+    INSTALLED_CLI if os.path.isfile(INSTALLED_CLI) else BUNDLED_CLI)
+SCREEN_ONLY = False
 
 SELF_SENDER_ID = 3   # 实测: 微信 4.1.x real_sender_id=3 恒为本人
 SYS_SENDER_ID = 9    # 系统/撤回消息
@@ -331,10 +335,10 @@ def media_exists(path):
 class Store:
     def __init__(self):
         for f, name in ((MSG_DB, "message_0.db"), (CONTACT_DB, "contact.db")):
-            if not os.path.exists(f):
+            if not os.path.isfile(f):
                 raise RuntimeError(
-                    f"缺少明文库 {f}。请先完成一次性提取: "
-                    f"sudo bash {os.path.join(BRIDGE_DIR, 'resume-extract.sh')}"
+                    f"缺少明文库 plain/{name}，无法查询历史记录。"
+                    "可手动打开微信会话，用 wechat_read_screen 读取窗口中可见的文字。"
                 )
         self.msg = sqlite3.connect(f"file:{MSG_DB}?mode=ro", uri=True)
         self.ct = sqlite3.connect(f"file:{CONTACT_DB}?mode=ro", uri=True)
@@ -1074,9 +1078,9 @@ def _maybe_sync():
     if age <= SYNC_MAX_AGE:
         return None
     try:
-        subprocess.run(["/bin/bash", SYNC_SCRIPT], timeout=SYNC_TIMEOUT,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT], timeout=SYNC_TIMEOUT,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return proc.returncode == 0
     except Exception:
         return False
 
@@ -1575,8 +1579,8 @@ TOOLS = [
     },
     {
         "name": "wechat_read_screen",
-        "description": ("实时 OCR 读取当前微信窗口屏幕上的聊天消息（不依赖本地库同步，同步延迟或验证发送结果时兜底用；"
-                        "会短暂激活微信窗口）。chat 为空时读当前打开的会话，否则先搜索并打开指定会话再读"),
+        "description": ("通过 OCR 读取微信窗口中可见的聊天文字，无需本地聊天库。"
+                        "省略 chat 读取当前会话，提供 chat 会操作微信界面以切换会话。"),
         "inputSchema": {"type": "object", "properties": {
             "chat": {"type": "string", "description": "会话备注名/昵称/username；为空读当前打开会话"},
             "limit": {"type": "integer", "description": "读取消息条数，默认 12"}}},
@@ -1617,8 +1621,54 @@ TOOLS = [
     },
 ]
 
+SCREEN_TOOLS = [
+    {
+        "name": "wechat_status",
+        "description": "检查微信窗口及读屏状态，不返回聊天文字。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    {
+        "name": "wechat_read_screen",
+        "description": ("识别用户手动打开的微信会话中当前可见的文字。"
+                        "不切换会话、不滚动、不发送消息，也不能检索历史。"),
+        "inputSchema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50,
+                      "description": "最多返回的可见文字行组数，默认 12"}},
+            "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+]
+SCREEN_NAMES = {t["name"] for t in SCREEN_TOOLS}
+TOOL_NAMES = {t["name"] for t in TOOLS}
+SCREEN_HINTS = {
+    "wechat_not_running": "请启动 Mac 微信并登录。",
+    "no_window": "请在当前桌面显示微信主窗口，解除最小化。",
+    "screen_permission_missing": "请在系统设置中给启动 MCP 的应用授予屏幕录制权限，然后退出并重开该应用。",
+    "window_capture_blocked": "系统报告该微信窗口不允许共享，无法截图。可以手动复制愿意分享的文字给 AI。",
+    "screenshot_failed": "请检查启动 MCP 的应用是否有屏幕录制权限，保持微信窗口可见后重试。",
+    "no_visible_text": "未识别到可见文字。请检查微信是否被遮挡或不允许截图。",
+    "logged_out_or_not_on_chats_tab": "请登录微信，打开中文版微信的聊天页，保持左上角搜索框可见。",
+    "no_open_chat": "请手动选中一个会话，保持会话标题可见。",
+}
+
+
 def wechat_status():
     st = _run_cli(["status"], timeout=30)
+    state = st.get("state", "cli_error")
+    status = {
+        "mode": "screen_only" if SCREEN_ONLY else "full",
+        "cli_ok": "error" not in st,
+        "state": state,
+        "wechat_running": st.get("wechat_running", state == "ready"),
+        "window": st.get("window"),
+    }
+    if "error" in st:
+        status["error"] = st["error"]
+    if state in SCREEN_HINTS:
+        status["hint"] = SCREEN_HINTS[state]
+    if SCREEN_ONLY:
+        return status
     sync_age = None
     try:
         u = os.path.join(PLAIN_DIR, ".updated")
@@ -1626,12 +1676,10 @@ def wechat_status():
             sync_age = int(time.time() - os.path.getmtime(u))
     except OSError:
         pass
-    cli_ok = "error" not in st
     return {
-        "cli_ok": cli_ok,
+        **status,
         "cli": WECHAT_CLI,
-        "wechat_running": st.get("state") == "ready",
-        "window": st.get("window"),
+        "db_missing": [os.path.basename(f) for f in (MSG_DB, CONTACT_DB) if not os.path.isfile(f)],
         "db_synced_seconds_ago": sync_age,
         "db_path": MSG_DB,
         "send_busy": os.path.exists(SEND_LOCK_FILE),
@@ -1642,7 +1690,10 @@ def wechat_read_screen(chat=None, limit=12):
     args = ["read", "--limit", str(max(1, min(50, int(limit or 12))))]
     if chat:
         args += ["--chat", str(chat)]
-    return _run_cli(args, timeout=120)
+    result = _run_cli(args, timeout=120)
+    if result.get("error") in SCREEN_HINTS:
+        result["hint"] = SCREEN_HINTS[result["error"]]
+    return result
 
 
 def _call_tool(name, args, store, wecom=None):
@@ -1678,6 +1729,32 @@ def _call_tool(name, args, store, wecom=None):
 
 # ---------------------------------------------------------------- main
 
+def call_tool(name, args):
+    if not isinstance(name, str) or name not in (SCREEN_NAMES if SCREEN_ONLY else TOOL_NAMES):
+        return {"error": "当前模式不提供该工具。"}
+    if not isinstance(args, dict):
+        return {"error": "工具参数必须是 JSON 对象。"}
+    if SCREEN_ONLY:
+        allowed = {"limit"} if name == "wechat_read_screen" else set()
+        if set(args) - allowed:
+            return {"error": "窗口只读模式只能读取手动打开的会话，不接受 chat 或其他未列出的参数。"}
+        limit = args.get("limit", 12)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            return {"error": "limit 必须是 1 到 50 之间的整数。"}
+    # Both UI tools must work before the first sync, even in full mode.
+    if name in SCREEN_NAMES:
+        return _call_tool(name, args, None)
+    if name.startswith("wecom_"):
+        _maybe_wecom_sync()
+        return _call_tool(name, args, None, WeComStore())
+    _maybe_sync()
+    try:
+        store = Store()
+    except (RuntimeError, sqlite3.Error, OSError) as e:
+        return {"error": str(e)}
+    return _call_tool(name, args, store)
+
+
 def handle(req):
     method = req.get("method")
     rid = req.get("id")
@@ -1685,31 +1762,32 @@ def handle(req):
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "wechat-bridge", "version": "3.0.0"}}}
+            "serverInfo": {"name": "wechat-bridge", "version": "3.1.0"}}}
     if method == "notifications/initialized":
         return None
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": SCREEN_TOOLS if SCREEN_ONLY else TOOLS}}
     if method == "tools/call":
-        name = req["params"]["name"]
-        args = req["params"].get("arguments") or {}
-        synced = _maybe_sync()
-        if name.startswith("wecom_"):
-            _maybe_wecom_sync()
-            result = _call_tool(name, args, None, WeComStore())
-        else:
-            store = None
-            try:
-                store = Store()
-            except RuntimeError as e:
-                return {"jsonrpc": "2.0", "id": rid, "result": {"content": [
-                    {"type": "text", "text": f"{e}\n（同步状态: {'刚执行过同步' if synced else '未触发同步'}）"}]}}
-            result = _call_tool(name, args, store)
-        return {"jsonrpc": "2.0", "id": rid, "result": {"content": [
-            {"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}}
+        params = req.get("params")
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid params"}}
+        result = call_tool(params.get("name"), params.get("arguments", {}))
+        body = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+        if isinstance(result, dict) and "error" in result:
+            body["isError"] = True
+        return {"jsonrpc": "2.0", "id": rid, "result": body}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}}
 
 def main():
+    global SCREEN_ONLY, WECHAT_CLI
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--screen-only", action="store_true", help="只检查微信状态并读取当前可见会话")
+    SCREEN_ONLY = parser.parse_args().screen_only
+    if SCREEN_ONLY:
+        # Bypass existing installations and their user-specific paths.
+        WECHAT_CLI = BUNDLED_CLI
     for line in sys.stdin:
         line = line.strip()
         if not line:

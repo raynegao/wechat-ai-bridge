@@ -3,7 +3,7 @@
 // Usage:
 //   wechat-cli4x status
 //   wechat-cli4x chats
-//   wechat-cli4x read --chat <name> [--limit N]
+//   wechat-cli4x read [--chat <name>] [--limit N]
 //   wechat-cli4x send --chat <name> --text <text> [--request-id ID]
 // All output is JSON on stdout; diagnostics on stderr.
 
@@ -67,6 +67,7 @@ func wechatApp() -> NSRunningApplication? {
 struct Win {
     let id: CGWindowID
     let bounds: CGRect  // global screen points, origin top-left
+    let sharingDisabled: Bool
 }
 
 func wechatWindows() -> [Win] {
@@ -83,23 +84,38 @@ func wechatWindows() -> [Win] {
               let X = b["X"], let Y = b["Y"], let W = b["Width"], let H = b["Height"],
               W > 300, H > 300
         else { continue }
-        wins.append(Win(id: num, bounds: CGRect(x: X, y: Y, width: W, height: H)))
+        wins.append(Win(id: num, bounds: CGRect(x: X, y: Y, width: W, height: H),
+                        sharingDisabled: (info[kCGWindowSharingState as String] as? Int) == 0))
     }
     return wins.sorted { $0.bounds.width * $0.bounds.height > $1.bounds.width * $1.bounds.height }
 }
 
 // MARK: - screenshot + OCR
 
+func captureError(_ win: Win) -> String {
+    if !CGPreflightScreenCaptureAccess() { return "screen_permission_missing" }
+    return win.sharingDisabled ? "window_capture_blocked" : "screenshot_failed"
+}
+
 func screenshot(_ win: Win) -> CGImage? {
-    let path = "/tmp/wechat4x-shot.png"
+    // A failed or concurrent capture must never return another chat's screenshot.
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("wechat4x-" + UUID().uuidString)
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+    } catch { return nil }
+    defer { try? fm.removeItem(at: dir) }
+    let path = dir.appendingPathComponent("window.png").path
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     p.arguments = ["-l", String(win.id), "-x", "-o", path]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
-    try? p.run()
+    do { try p.run() } catch { return nil }
     p.waitUntilExit()
-    guard let img = NSImage(contentsOfFile: path),
+    guard p.terminationStatus == 0,
+          let img = NSImage(contentsOfFile: path),
           let tiff = img.tiffRepresentation,
           let rep = NSBitmapImageRep(data: tiff) else { return nil }
     return rep.cgImage
@@ -409,10 +425,16 @@ func cmdStatus() {
     guard let win = wechatWindows().first else {
         out(["state": "no_window", "wechat_running": true]); return
     }
-    var state = "logged_out"
+    let state: String
     if let cg = screenshot(win) {
         let lines = ocr(cg)
-        state = hasSearchBox(lines) ? "ready" : "logged_out_or_not_on_chats_tab"
+        if lines.isEmpty {
+            state = win.sharingDisabled ? captureError(win) : "no_visible_text"
+        } else {
+            state = hasSearchBox(lines) ? "ready" : "logged_out_or_not_on_chats_tab"
+        }
+    } else {
+        state = captureError(win)
     }
     out(["state": state, "wechat_running": true,
          "window": ["x": win.bounds.origin.x, "y": win.bounds.origin.y,
@@ -436,21 +458,25 @@ func cmdChats() {
 func cmdRead(chat: String?, limit: Int) {
     guard wechatApp() != nil else { out(["error": "wechat_not_running"]); return }
     guard let win = wechatWindows().first else { out(["error": "no_window"]); return }
-    let effChat: String
     if let c = chat {
         if let err = openChat(win, name: c) { out(err); return }
-        effChat = c
-    } else {
-        // 无 --chat：读当前打开的会话，从右面板标题 OCR 取会话名
-        guard let cg0 = screenshot(win) else { out(["error": "screenshot_failed"]); return }
-        let h = headerText(ocr(cg0))
-        guard !h.isEmpty else { out(["error": "no_open_chat"]); return }
-        effChat = h
     }
-    guard let cg = screenshot(win) else { out(["error": "screenshot_failed"]); return }
-    let ls = ocr(cg).filter { L.msgZoneX.contains($0.x) && L.readZoneY.contains($0.y) }
+    // Read the title and messages from the same frame, even if the user switches chats.
+    guard let cg = screenshot(win) else { out(["error": captureError(win)]); return }
+    let lines = ocr(cg)
+    guard !lines.isEmpty else {
+        out(["error": win.sharingDisabled ? captureError(win) : "no_visible_text"]); return
+    }
+    let header = headerText(lines)
+    guard !header.isEmpty else { out(["error": "no_open_chat"]); return }
+    if let c = chat, !headerMatches(header, c) {
+        out(["error": "header_verify_failed"]); return
+    }
+    let ls = lines.filter {
+        L.msgZoneX.contains($0.x) && $0.y > L.inputZoneY.upperBound && $0.y < L.headerZoneY.lowerBound
+    }
         .sorted { $0.y > $1.y }
-    // cluster lines into rows (top = newest)
+    // Vision coordinates increase upwards. Keep the bottom rows and return them in reading order.
     var rows: [[Line]] = []
     var cur: [Line] = []
     var lastY: Double? = nil
@@ -460,7 +486,7 @@ func cmdRead(chat: String?, limit: Int) {
     }
     if !cur.isEmpty { rows.append(cur) }
     var msgs: [[String: String]] = []
-    for row in rows.prefix(limit) {
+    for row in rows.suffix(max(1, limit)) {
         let s = row.sorted { $0.x < $1.x }
         guard let first = s.first else { continue }
         if s.count > 1, first.text.hasSuffix("：") || first.text.hasSuffix(":") {
@@ -470,7 +496,7 @@ func cmdRead(chat: String?, limit: Int) {
             msgs.append(["text": s.map(\.text).joined(separator: " ")])
         }
     }
-    out(["chat": effChat, "messages": Array(msgs.reversed())])
+    out(["chat": chat ?? header, "messages": msgs])
 }
 
 func cmdSend(chat: String, text: String, requestId: String?) {

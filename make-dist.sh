@@ -3,9 +3,9 @@
 # make-dist.sh — 打包一个可分发、可一键安装的微信 AI 桥接压缩包
 # 产出：wechat-bridge-dist-v<日期>.tar.gz
 #   包含：bridge 工程（去掉本机数据与密钥）+ wechat-cli 源码 + 通用二进制
-# 目标机用法：解压后 bash install.sh —— 装 CLI、装同步、注册 MCP、提取密钥、冒烟，全自动。
+# 目标机用法见 README.md。窗口只读模式运行 bash install.sh --screen-only。
 # ============================================================
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRIDGE="$SCRIPT_DIR"
@@ -20,6 +20,7 @@ say() { printf '\033[1;36m[dist]\033[0m %s\n' "$*"; }
 say "复制 bridge 工程（剔除本机数据）"
 # 用 tar 排除清单拷贝：本机明文库/密钥/审计/锁/缓存一律不带
 tar -C "$BRIDGE" \
+  --exclude './.git' --exclude './AGENTS.md' --exclude './CLAUDE.md' \
   --exclude './plain' --exclude './plain_wecom' --exclude './decrypted' \
   --exclude './work' --exclude './media' --exclude './send' \
   --exclude './all_keys.json' --exclude './wecom_keys.json' \
@@ -46,8 +47,14 @@ cp "$BRIDGE/bin/wechat-cli4x" "$OUT/wechat-bridge/bin/wechat-cli4x" 2>/dev/null 
 cat > "$OUT/wechat-bridge/安装说明.txt" << 'DOC'
 微信 AI 桥接 — 安装说明
 ========================
-1. 解压本压缩包，进入 wechat-bridge 目录
-2. 一条命令安装：
+解压后进入 wechat-bridge 目录。第一次使用 Codex 可安装窗口只读模式。
+
+     bash install.sh --screen-only
+
+验证与排障见 README.md。窗口模式不需要下面的完整模式步骤。
+
+完整模式
+--------
 
      bash install.sh
 
@@ -57,14 +64,12 @@ cat > "$OUT/wechat-bridge/安装说明.txt" << 'DOC'
      --with-key-extract  安装时顺便做一次性密钥提取（需 sudo，会引导微信重登一次）
      --dry-run        只检查不落盘（看看会做什么）
 
-4. 按屏幕提示授权三个系统权限（辅助功能 / 屏幕录制 / 完全磁盘访问）
-5. 首次读消息前提取密钥：sudo bash first-extract.sh（install.sh --with-key-extract 已含此步）
-6. 验证：让 AI 发一条消息给「文件传输助手」（AI 会先向你确认）
+历史查询需要本机可用的聊天库。加载工具后仍需验证实际查询。
 
 详细文档：移植适配.md
 DOC
 
 say "打包"
-tar -C "$OUT" -czf "$BRIDGE/work/wechat-bridge-dist-$STAMP.tar.gz" wechat-bridge wechat-cli
+tar -C "$OUT" -czf "$BRIDGE/work/wechat-bridge-dist-$STAMP.tar.gz" wechat-bridge
 ls -lh "$BRIDGE/work/wechat-bridge-dist-$STAMP.tar.gz"
-say "完成。发给对方：解压 → bash wechat-bridge/install.sh"
+say "完成。窗口只读安装命令为 bash wechat-bridge/install.sh --screen-only"

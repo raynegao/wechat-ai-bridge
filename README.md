@@ -1,22 +1,72 @@
-# 微信 → Codex / Claude 桥接（wechat-ai-bridge）
+# 微信 AI 桥接（macOS）
 
-目标：让本机 Codex CLI / Claude Code / DSH 通过 MCP 随时查询微信聊天记录（历史全量 + 几分钟内的增量），并可靠地发送消息（界面驱动，层层验证）。
+第一次在 Mac 上接入 Codex，建议用**窗口只读模式**。你在微信里选中会话，AI 按需识别窗口里看得到的文字。无需聊天备份或数据库密钥，不能搜索屏幕外的历史记录，也不能发消息。识别出的文字会交给 AI 客户端，请只打开你愿意分享的内容。
 
-> 📖 **完整攻略见 [完整攻略.md](./完整攻略.md)**：原理、环境实测、六步全流程、使用示例、FAQ、安全与备选方案。README 只作工程说明。
-> 🧳 **换一台 Mac 安装 → [移植适配.md](./移植适配.md)**：`bash install.sh` 一键落地（编译/预编译 CLI、launchd 同步、权限、冒烟、自动注册 MCP 客户端），换微信版本用 `wechat-cli4x calibrate` 重新标定。
-> 📦 **GitHub 仓库：[`raynegao/wechat-ai-bridge`](https://github.com/raynegao/wechat-ai-bridge)**（公开）。别人安装：
+<a id="agent-install"></a>
 
-```bash
-git clone git@github.com:raynegao/wechat-ai-bridge.git
-cd wechat-ai-bridge && bash install.sh
+## 复制给 Agent 安装
+
+把下面整段复制给你 Mac 上的 Codex 或其他能操作本机终端的 Agent。
+
+```text
+请在我的 Mac 上为 Codex 安装并验证微信 MCP 的窗口只读模式。
+仓库是 https://github.com/raynegao/wechat-ai-bridge 。
+
+检查 macOS 13+、Python 3.9+ 和 Git。用 HTTPS 克隆到 ~/tools/wechat-ai-bridge。
+已有仓库时，核对来源，仅在干净的 main 分支上用 git pull --ff-only 更新。
+有本地改动或来源不符就保留原目录，另选空目录克隆。
+
+先检查 install.sh 确实支持 --screen-only。旧版会忽略未知参数，请勿运行旧版。
+在仓库根目录运行 bash install.sh --screen-only。保留原 wechat 条目，只新增 wechat_screen。
+若找不到 Codex CLI，将脚本打印的配置合并到 Codex 的 config.toml，保留其他设置。
+不要找备份、改微信签名、提取密钥、安装后台任务或发消息。
+
+确认 wechat_screen 只列出 wechat_status 和 wechat_read_screen。
+需要重启 Codex、登录微信或授权屏幕录制时，告诉我具体操作。
+等我打开愿意分享的测试会话，再调用 wechat_status。
+如果 state 是 ready，调用 wechat_read_screen，只传 {"limit":1}。
+分别报告配置是否写入、Codex 是否连上、是否读到了可见文字。不要复述聊天内容。
+失败时给出状态码和下一步。只列出工具不算读屏成功。
 ```
 
-## 本机现状（2026-12-02 更新）
+## 自己安装
+
+需要 macOS 13+、Git、Python 3.9+ 和中文版桌面微信 4.x。随仓库提供的窗口工具支持 Apple Silicon 和 Intel，无需编译。安装脚本只检查 MCP 并注册 Codex，不会读取窗口。
+
+```bash
+git clone https://github.com/raynegao/wechat-ai-bridge.git &&
+cd wechat-ai-bridge &&
+bash install.sh --screen-only
+```
+
+注册后请保留仓库路径。其他 MCP 客户端可以运行 `bash install.sh --screen-only --dry-run`，按输出的 `command` 和 `args` 配置 stdio。窗口只读模式不需要辅助功能或完全磁盘访问权限。
+
+### 怎样确认可以用了
+
+1. 重启 Codex，确认 `wechat_screen` 下有 **2 个**工具。若看到的是原 `wechat` 下的 5 个工具，请检查服务名、启动路径和工具筛选设置。
+2. 在 Mac 微信里手动打开测试会话。调用 `wechat_status`，检查 `mode=screen_only`、`state=ready`。
+3. 调用 `wechat_read_screen`，只传 `{"limit":1}`。返回非空的 `messages` 且文字对应当前会话，才算读屏成功。OCR 可能漏字、错行或识别不准。
+
+| 状态或报错 | 怎么处理 |
+|---|---|
+| `screen_permission_missing` | 在系统设置 → 隐私与安全性 → 屏幕录制（或“屏幕与系统音频录制”）里授权实际启动 MCP 的应用，再完全退出并重开它。终端和 Codex 桌面应用的授权可能不同。 |
+| `window_capture_blocked` | 微信窗口不允许截图。重装 MCP 或寻找备份都不能解决。可以手动复制选中的文字给 AI。 |
+| `no_window`、`no_open_chat`、`no_visible_text` | 显示微信主窗口，打开有文字的会话，让标题和消息区可见。窗口过宽时试着缩到普通聊天窗口大小。 |
+| `logged_out_or_not_on_chats_tab` | 登录中文版微信，切回聊天页，检查左上角搜索框是否可见。 |
+| 缺少 `message_0.db` 或 `contact.db` | 调用的是依赖聊天库的工具。窗口只读请选 `wechat_screen`，无需找 ZIP 或 Backup 目录。 |
+
+## 完整模式与工程说明
+
+不带 `--screen-only` 的原版服务列出 **15 个**工具。历史查询需要本机对应账号的明文聊天库。原安装脚本会配置同步任务，不能靠注册 MCP 自动获得历史数据。窗口只读模式无需执行下文的完整模式步骤。
+
+[移植适配](./移植适配.md) · [早期完整模式实测记录](./完整攻略.md)
+
+### 原开发环境（2026-12-02）
 
 - 微信 **4.2.1** 运行中；读走本地解密库（launchd 每 30s 同步），发走 `~/tools/wechat-cli/wechat-cli4x` 界面驱动（截图+OCR+CGEvent，已适配 4.2.x 无辅助功能树的情况）
-- 数据目录：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_t8ba8p2nbmuj22_909a/db_storage/`
+- 数据目录：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_EXAMPLE/db_storage/`
 - MCP 服务 15 个工具：读（list_chats / recent_messages / chat_history / search_messages / search_contacts / chat_media / get_media）、发（wechat_send_message）、状态兜底（wechat_status / wechat_read_screen）、企业微信（wecom_* 5 个）
-- 本机接入清单：`/Users/rayne/AI共享进度/工具/mcp清单.json` 的 `wechat` 条目（env 带 `WECHAT_CLI`）
+- 本机接入清单：`~/AI共享进度/工具/mcp清单.json` 的 `wechat` 条目（env 带 `WECHAT_CLI`）
 
 ## 架构
 
@@ -61,18 +111,18 @@ launchctl load ~/Library/LaunchAgents/com.wechat-bridge.sync.plist
 
 ## 注册 MCP
 
-**Codex**（`~/.codex/config.toml` 追加）：
+**Codex** 请在 `~/.codex/config.toml` 中使用自己电脑上 `server.py` 的绝对路径。
 
 ```toml
 [mcp_servers.wechat]
 command = "python3"
-args = ["/Users/rayne/tools/wechat-ai-bridge/server.py"]
+args = ["/absolute/path/to/wechat-ai-bridge/server.py"]
 ```
 
-**Claude Code**：
+**Claude Code** 请在仓库根目录运行。
 
 ```bash
-claude mcp add wechat -- python3 /Users/rayne/tools/wechat-ai-bridge/server.py
+claude mcp add wechat -- python3 "$PWD/server.py"
 ```
 
 ## 使用示例

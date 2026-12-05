@@ -8,7 +8,8 @@
 
 - `src/wx4x/main.swift` → 编译产物 `wechat-cli4x`：CLI 驱动，4 个子命令（status/chats/read/send），stdout 输出 JSON。
 - MCP 服务器已并入 `~/tools/wechat-ai-bridge/server.py`（v3 整合版，见该目录 README「发送消息」一节）。本目录不再有独立 MCP server（原 server.ts 已删）。
-- bridge 通过环境变量 `WECHAT_CLI` 找到本 CLI，默认 `/Users/rayne/tools/wechat-cli/wechat-cli4x`。
+- 窗口只读模式使用仓库中的 `bin/wechat-cli4x`，仅调用 `status` 和不带 `--chat` 的 `read`。见 [安装说明](../README.md#agent-install)。
+- 完整模式优先使用 `WECHAT_CLI` 指定的程序，其次为 `~/tools/wechat-cli/wechat-cli4x`，最后使用仓库自带的程序。
 
 ## 编译
 

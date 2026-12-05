@@ -4,7 +4,8 @@
 # 在任意 macOS 上：装 CLI、装同步、注册到已装的 AI 客户端、查权限、冒烟、（可选）提取密钥。
 #
 # 用法：
-#   bash install.sh                     # 全自动安装
+#   bash install.sh --screen-only       # Codex 窗口只读，无需数据库、sudo 或后台任务
+#   bash install.sh                     # 原有完整模式
 #   bash install.sh --prebuilt-cli      # 用自带通用二进制，不编译
 #   bash install.sh --no-sudo           # 不装 /Library/LaunchDaemons 30s 守护
 #   bash install.sh --with-key-extract  # 装完直接做一次性密钥提取（sudo+微信重登）
@@ -15,15 +16,17 @@
 # ============================================================
 set -uo pipefail
 
-NO_SUDO=0; SMOKE_ONLY=0; PREBUILT=0; DRY=0; WITH_KEY=0
+NO_SUDO=0; SMOKE_ONLY=0; PREBUILT=0; DRY=0; WITH_KEY=0; SCREEN_ONLY=0
 for a in "$@"; do
   case "$a" in
+    --screen-only) SCREEN_ONLY=1 ;;
     --no-sudo) NO_SUDO=1 ;;
     --smoke) SMOKE_ONLY=1 ;;
     --prebuilt-cli) PREBUILT=1 ;;
     --with-key-extract) WITH_KEY=1 ;;
     --dry-run) DRY=1 ;;
     -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    *) echo "未知选项 $a，请查看 bash install.sh --help" >&2; exit 2 ;;
   esac
 done
 
@@ -46,6 +49,17 @@ fail() { printf '\033[1;31m[install]\033[0m %s\n' "$*"; }
 dry()  { [ "$DRY" = 1 ] && { printf '  \033[2m[dry-run]\033[0m %s\n' "$*"; return 0; } || return 1; }
 sys()  { dry "会执行：$*" || "$@"; }
 
+# Keep this path separate from the full install, including all permission probes.
+if [ "$SCREEN_ONLY" = 1 ]; then
+  [ "$WITH_KEY" = 0 ] || { fail "--screen-only 不能搭配 --with-key-extract"; exit 2; }
+  [ "$(uname -s)" = Darwin ] || { fail "窗口只读模式需要 macOS 13 或以上"; exit 1; }
+  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || { fail "请使用 macOS 13 或以上"; exit 1; }
+  "$PY3" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
+    fail "请先安装 Python 3.9 或以上，并确认 python3 --version 可用"; exit 1;
+  }
+  exec "$PY3" -IB "$BRIDGE/tools/install_screen.py" "$DRY" "$SMOKE_ONLY"
+fi
+
 # ---------- 1. 环境检查 ----------
 say "1/7 环境检查"
 SW_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
@@ -65,7 +79,7 @@ fi
 # ---------- 2. 编译/复制 CLI ----------
 say "2/7 准备 UI 驱动 CLI（wechat-cli4x）"
 if [ "$SMOKE_ONLY" = 0 ]; then
-  mkdir -p "$CLI_DIR"
+  sys mkdir -p "$CLI_DIR"
   if [ "$PREBUILT" = 1 ]; then
     if [ -x "$BRIDGE/bin/wechat-cli4x" ]; then
       sys cp "$BRIDGE/bin/wechat-cli4x" "$CLI" && sys chmod +x "$CLI"
@@ -97,6 +111,7 @@ fi
 
 if [ "$SMOKE_ONLY" = 1 ]; then
   say "仅冒烟模式"
+  dry "检查 CLI 和窗口布局" && exit 0
   "$CLI" status || warn "CLI status 失败（微信可能没在运行，或窗口未打开）"
   "$CLI" calibrate 2>/dev/null | head -c 400; echo
   exit 0
@@ -106,7 +121,7 @@ fi
 say "3/7 安装库同步任务"
 gen_plist() { sed -e "s|__LABEL__|$2|g" -e "s|__BRIDGE__|$BRIDGE|g" -e "s|__HOME__|$HOME_DIR|g" "$1" > "$3"; }
 AGENT_PLIST="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"
-mkdir -p "$HOME_DIR/Library/LaunchAgents"
+sys mkdir -p "$HOME_DIR/Library/LaunchAgents"
 if ! dry "生成并加载 $AGENT_PLIST"; then
   gen_plist "$BRIDGE/launchd-agent.plist.template" "$LABEL" "$AGENT_PLIST"
   launchctl unload "$AGENT_PLIST" 2>/dev/null || true
@@ -133,31 +148,40 @@ fi
 
 # ---------- 4. 权限 ----------
 say "4/7 权限（发送功能必需，读库只需「完全磁盘访问」）"
-MISSING=0
-if ! osascript -e 'tell application "System Events" to return UI elements enabled' >/dev/null 2>&1; then
-  MISSING=1
-  warn "「辅助功能」未授予运行本终端的程序 —— CLI 的点击键盘都靠它"
-  dry "打开系统设置：辅助功能" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null || true
+if ! dry "检查辅助功能、屏幕录制和微信容器权限"; then
+  MISSING=0
+  if ! osascript -e 'tell application "System Events" to return UI elements enabled' >/dev/null 2>&1; then
+    MISSING=1
+    warn "「辅助功能」未授予运行本终端的程序 —— CLI 的点击键盘都靠它"
+    dry "打开系统设置：辅助功能" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null || true
+  fi
+  if ! screencapture -x /tmp/wxb-probe.png 2>/dev/null; then
+    MISSING=1
+    warn "「屏幕录制」未授予 —— CLI 截图 OCR 靠它"
+    dry "打开系统设置：屏幕录制" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" 2>/dev/null || true
+  else
+    rm -f /tmp/wxb-probe.png
+  fi
+  if ! ls "$HOME_DIR/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files" >/dev/null 2>&1; then
+    MISSING=1
+    warn "读不到微信容器目录 —— 给运行 AI 的终端授予「完全磁盘访问权限」（首次密钥提取还需 sudo）"
+    dry "打开系统设置：完全磁盘访问" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" 2>/dev/null || true
+  fi
+  [ "$MISSING" = 0 ] && ok "权限检测通过"
 fi
-if ! screencapture -x /tmp/wxb-probe.png 2>/dev/null; then
-  MISSING=1
-  warn "「屏幕录制」未授予 —— CLI 截图 OCR 靠它"
-  dry "打开系统设置：屏幕录制" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" 2>/dev/null || true
-else
-  rm -f /tmp/wxb-probe.png
-fi
-if ! ls "$HOME_DIR/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files" >/dev/null 2>&1; then
-  MISSING=1
-  warn "读不到微信容器目录 —— 给运行 AI 的终端授予「完全磁盘访问权限」（首次密钥提取还需 sudo）"
-  dry "打开系统设置：完全磁盘访问" || open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" 2>/dev/null || true
-fi
-[ "$MISSING" = 0 ] && ok "权限检测通过"
 
 # ---------- 5. 冒烟 ----------
 say "5/7 冒烟验证"
-"$CLI" status || warn "CLI status 失败（微信没在运行或窗口没打开？）"
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install","version":"0"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | "$PY3" "$BRIDGE/server.py" 2>/dev/null | tail -1 | "$PY3" -c "import json,sys; d=json.load(sys.stdin); ts=[t['name'] for t in d['result']['tools']]; print('  MCP 工具数:', len(ts))" || warn "bridge server 冒烟失败"
-bash "$BRIDGE/sync.sh" >/tmp/wxb-sync.log 2>&1 && ok "库同步执行成功（明文库 plain/ 已就绪）" || warn "库同步未完成（首次需先提取密钥，见第 6/7 步）"
+if ! dry "检查 CLI、MCP 工具和数据库同步"; then
+  "$CLI" status || warn "CLI status 失败（微信没在运行或窗口没打开？）"
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install","version":"0"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | "$PY3" "$BRIDGE/server.py" 2>/dev/null | tail -1 | "$PY3" -c "import json,sys; d=json.load(sys.stdin); ts=[t['name'] for t in d['result']['tools']]; print('  MCP 工具数:', len(ts))" || warn "bridge server 冒烟失败"
+  if bash "$BRIDGE/sync.sh" >/tmp/wxb-sync.log 2>&1 &&
+      [ -s "$BRIDGE/plain/message_0.db" ] && [ -s "$BRIDGE/plain/contact.db" ]; then
+    ok "发现本地聊天库和联系人库。历史查询仍需用实际工具验证。"
+  else
+    warn "历史记录尚不可用。只需读取当前窗口时，可用 bash install.sh --screen-only。"
+  fi
+fi
 
 # ---------- 6. 密钥提取（可选） ----------
 say "6/7 密钥提取"
@@ -274,6 +298,6 @@ fi
 if [ "$DRY" = 1 ]; then
   ok "dry-run 结束：以上即实际会执行的动作。去掉 --dry-run 重新运行即正式安装。"
 else
-  ok "安装完成。验证发送：让 AI 用 wechat_send_message 发一条给「文件传输助手」（AI 会先向你确认）。"
+  say "安装步骤已结束。请看上方注册和同步结果。工具加载成功不代表可以查询历史。"
   ok "界面操作异常（换微信版本）时：$CLI calibrate 对照调整 $CLI_SRC 顶部 L 结构体后重编译。"
 fi
