@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
@@ -46,19 +47,18 @@ from message_query import (
     time_filter,
 )
 
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
 SYNC_SCRIPT = os.path.join(BRIDGE_DIR, "sync.sh")
 SYNC_MAX_AGE = int(os.environ.get("WECHAT_SYNC_MAX_AGE", "20"))
 SYNC_TIMEOUT = int(os.environ.get("WECHAT_SYNC_TIMEOUT", "150"))
-# 整合版（2026-12-02）：发送走 wechat-cli4x（截图+OCR+CGEvent 驱动微信 4.2.x），
-# 读消息仍走本文件的原库直读。wechat-cli4x 源码在 ~/tools/wechat-cli/src/wx4x/main.swift。
+# 固定用同一版本的窗口工具发送。旧的 WECHAT_CLI 设置仍可用于读屏。
 BUNDLED_CLI = os.path.join(BRIDGE_DIR, "bin", "wechat-cli4x")
 INSTALLED_CLI = os.path.expanduser("~/tools/wechat-cli/wechat-cli4x")
 WECHAT_CLI = os.environ.get("WECHAT_CLI") or (
-    INSTALLED_CLI if os.path.isfile(INSTALLED_CLI) else BUNDLED_CLI)
+    BUNDLED_CLI if os.path.isfile(BUNDLED_CLI) else INSTALLED_CLI)
 SCREEN_ONLY = False
 PORTABLE = None
 PORTABLE_TOOLS = None
@@ -1155,192 +1155,18 @@ def _maybe_wecom_sync():
         return False
 
 # ---------------------------------------------------------------- send（UI 自动化）
-# 微信 4.2.1 主窗口内容自绘、AX 树为空，只能用「菜单命令 + 剪贴板粘贴 + 坐标点击」驱动：
-#   激活微信 → 窗口>聊天 → 编辑>搜索 → 粘贴会话名 → 打开首个结果 → 粘贴正文 → 点「发送」
-# 输入框里按 return 是换行不发送，所以发送靠点击输入框右下角的绿色「发送」按钮。
-# 发送后轮询 plain/message_0.db（launchd 每 30 秒同步一次）确认消息落库。
-
-WECHAT_BUNDLE = "com.tencent.xinWeChat"
+# 只向已核对的微信窗口发送按键。按回车后等待本机同步记录，不自动重发。
 SEND_MAX_LEN = 4000
 SEND_LOCK_FILE = os.path.join(BRIDGE_DIR, ".send.lock")
 SEND_AUDIT_LOG = os.path.join(BRIDGE_DIR, "send-audit.log")  # 不记录目标、正文或窗口信息
 SEND_VERIFY_TIMEOUT = int(os.environ.get("WECHAT_SEND_VERIFY_TIMEOUT", "60"))
-# 搜索框可搜到的联系人类型：1 好友/公众号，2 群，5-7 企业微信联系人（3 是群里的陌生人，搜不到）
+# 支持的联系人类型：1 好友/公众号，2 群，5-7 企业微信联系人（3 是群里的陌生人，搜不到）
 SEND_SEARCHABLE_TYPES = (1, 2, 5, 6, 7)
 SEND_ALIASES = {"文件传输助手": "filehelper", "filehelper": "filehelper"}
-# 界面参数（单位 pt，相对主窗口），2026-11-28 在 4.2.1 上实测
-# 发送流程是否已在本机校准（能在发送前核对目标会话）。未校准时 wechat_send_message 只允许 dry_run。
-SEND_UI_CALIBRATED = os.environ.get("WECHAT_SEND_CALIBRATED") == "1"
-SEND_UI = {
-    "send_dx": 44, "send_dy": 35,        # 「发送」按钮中心 = (窗口右边 - 44, 窗口底边 - 35)
-    "open_mode": "enter",                 # 搜索后打开首个结果：enter 回车 / click 点击 result_dx,dy
-    "result_dx": 160, "result_dy": 110,
-    "settle_activate": 0.8, "settle_search": 1.5, "settle_open": 1.2,
-    "min_win_w": 400, "min_win_h": 450,   # 小于此尺寸视为只有登录窗（未登录）
-}
-
-WECHAT_SEND_JXA = r"""
-ObjC.import('Cocoa');
-ObjC.import('CoreGraphics');
-
-function postMouse(type, x, y) {
-  var e = $.CGEventCreateMouseEvent(null, type, {x: x, y: y}, $.kCGMouseButtonLeft);
-  $.CGEventPost($.kCGHIDEventTap, e);
-}
-function click(x, y) {
-  postMouse($.kCGEventMouseMoved, x, y); delay(0.1);
-  postMouse($.kCGEventLeftMouseDown, x, y); delay(0.06);
-  postMouse($.kCGEventLeftMouseUp, x, y);
-}
-function savePasteboard(pb) {
-  var out = [];
-  var items = pb.pasteboardItems;
-  if (!items || items.isNil()) return out;
-  for (var i = 0; i < items.count; i++) {
-    var it = items.objectAtIndex(i), ts = it.types, entry = [];
-    for (var j = 0; j < ts.count; j++) {
-      var t = ts.objectAtIndex(j), d = it.dataForType(t);
-      if (d && !d.isNil()) entry.push([t, d]);
-    }
-    out.push(entry);
-  }
-  return out;
-}
-function restorePasteboard(pb, saved) {
-  pb.clearContents;
-  if (!saved.length) return;
-  var arr = [];
-  saved.forEach(function (entry) {
-    var it = $.NSPasteboardItem.alloc.init;
-    entry.forEach(function (p) { it.setDataForType(p[1], p[0]); });
-    arr.push(it);
-  });
-  pb.writeObjects($(arr));
-}
-function setClipboard(pb, s) {
-  pb.clearContents;
-  pb.setStringForType($(s), $.NSPasteboardTypeString);
-}
-function frontName(se) {
-  try { return se.processes.whose({frontmost: true})[0].name(); } catch (e) { return ''; }
-}
-function ensureFront(se) {
-  var n = frontName(se);
-  if (n !== 'WeChat') throw new Error('微信不在前台（当前前台: ' + n + '），已中止，避免把内容输进别的程序');
-}
-function mainWindow(proc, cfg) {
-  var best = null;
-  proc.windows().forEach(function (w) {
-    var p = w.position(), s = w.size();
-    if (!best || s[0] * s[1] > best.w * best.h) best = {x: p[0], y: p[1], w: s[0], h: s[1]};
-  });
-  if (!best || best.w < cfg.min_win_w || best.h < cfg.min_win_h) return null;
-  return best;
-}
-function menu(proc, top, item) {
-  proc.menuBars[0].menuBarItems.byName(top).menus[0].menuItems.byName(item).click();
-}
-
-function drive(cfg, se, pb, step) {
-  var proc = se.processes.byName('WeChat');
-  if (!proc.exists()) return {ok: false, stage: 'precheck', error: '微信未运行'};
-  if (cfg.mode === 'state') {
-    var ws = proc.windows().map(function (w) { return [w.position(), w.size()]; });
-    return {ok: true, windows: ws, main: mainWindow(proc, cfg)};
-  }
-  Application('com.tencent.xinWeChat').activate();
-  delay(cfg.settle_activate);
-  ensureFront(se);
-  var win = mainWindow(proc, cfg);
-  if (!win) return {ok: false, stage: 'precheck', error: '没找到微信主窗口（可能未登录，只剩登录窗）'};
-  step('activated ' + JSON.stringify(win));
-
-  // 先切到通讯录再切回聊天，把键盘焦点从当前会话的输入框挪走，避免搜索词误粘进别人的输入框
-  menu(proc, '窗口', '通讯录'); delay(0.4);
-  ensureFront(se); menu(proc, '窗口', '聊天'); delay(0.5);
-  ensureFront(se); menu(proc, '编辑', '搜索'); delay(0.6);
-  setClipboard(pb, cfg.keyword);
-  ensureFront(se); se.keystroke('a', {using: 'command down'}); delay(0.1);
-  ensureFront(se); se.keystroke('v', {using: 'command down'});
-  delay(cfg.settle_search);
-  step('search pasted');
-  if (cfg.stop_after === 'search') return {ok: true, stage: 'search', window: win};
-
-  ensureFront(se);
-  if (cfg.open_mode === 'click') click(win.x + cfg.result_dx, win.y + cfg.result_dy);
-  else se.keyCode(36);
-  delay(cfg.settle_open);
-  step('chat opened (' + cfg.open_mode + ')');
-  if (cfg.stop_after === 'open') return {ok: true, stage: 'open', window: win};
-
-  setClipboard(pb, cfg.text);
-  ensureFront(se); se.keystroke('v', {using: 'command down'});
-  delay(0.6);
-  step('text pasted');
-  if (cfg.stop_after === 'paste') return {ok: true, stage: 'paste', window: win};
-
-  win = mainWindow(proc, cfg) || win;
-  ensureFront(se);
-  var bx = win.x + win.w - cfg.send_dx, by = win.y + win.h - cfg.send_dy;
-  click(bx, by);
-  step('send clicked at ' + bx + ',' + by);
-  delay(0.6);
-  return {ok: true, stage: 'sent', window: win, send_button: [bx, by]};
-}
-
-function run(argv) {
-  var cfg = JSON.parse(argv[0]);
-  var log = [], t0 = Date.now();
-  function step(s) { log.push(((Date.now() - t0) / 1000).toFixed(2) + 's ' + s); }
-  var se = Application('System Events');
-  var pb = $.NSPasteboard.generalPasteboard;
-  var saved = cfg.mode === 'state' ? null : savePasteboard(pb);
-  var prevFront = null;
-  try { prevFront = se.processes.whose({frontmost: true})[0].bundleIdentifier(); } catch (e) {}
-  var m0 = $.CGEventGetLocation($.CGEventCreate(null));
-  var result;
-  try {
-    result = drive(cfg, se, pb, step);
-  } catch (e) {
-    result = {ok: false, stage: 'ui', error: String(e && e.message || e)};
-  } finally {
-    if (saved !== null) {
-      delay(0.3);
-      try { restorePasteboard(pb, saved); } catch (e) { log.push('clipboard restore failed: ' + e); }
-      postMouse($.kCGEventMouseMoved, m0.x, m0.y);
-      if (prevFront && prevFront !== 'com.tencent.xinWeChat' && !cfg.stop_after) {
-        try { Application(prevFront).activate(); } catch (e) {}
-      }
-    }
-  }
-  result.log = log;
-  return JSON.stringify(result);
-}
-"""
-
-
-def _run_send_jxa(cfg, timeout=60):
-    full = dict(SEND_UI)
-    full.update(cfg)
-    try:
-        r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-", json.dumps(full, ensure_ascii=False)],
-                           input=WECHAT_SEND_JXA, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "stage": "ui", "error": "界面自动化超时"}
-    out = (r.stdout or "").strip()
-    try:
-        return json.loads(out.splitlines()[-1]) if out else {
-            "ok": False, "stage": "ui", "error": (r.stderr or "osascript 无输出").strip()[-500:]}
-    except json.JSONDecodeError:
-        return {"ok": False, "stage": "ui", "error": out[-500:] or r.stderr[-500:]}
 
 
 def _resolve_send_target(store, to):
-    """收件人 -> {"username", "display", "keyword"}；找不到/有歧义/搜索会撞名时返回 error。
-
-    只接受精确匹配（wxid、备注、昵称、微信号之一完全相等），绝不模糊猜收件人。
-    界面上是按 keyword 搜索后打开首个结果，所以还要求 keyword 不被别的联系人/群名包含，
-    否则首个结果可能不是目标。"""
+    """精确解析账号，再核对完整窗口标题。即使用 wxid 指定，标题也必须唯一。"""
     to = (to or "").strip()
     if not to:
         return {"error": "缺少收件人 to"}
@@ -1372,26 +1198,32 @@ def _resolve_send_target(store, to):
     if row is None:
         return {"error": f"联系人库里没有 {uname}"}
     if row[4] not in SEND_SEARCHABLE_TYPES or row[5]:
-        return {"error": f"{store.display(uname)}（{uname}）不是好友/群，微信搜索框搜不到，无法发送"}
+        return {"error": f"{store.display(uname)}（{uname}）不属于可发送的联系人或群"}
     keyword = (row[1] or row[2] or "").strip()
     if not keyword:
-        return {"error": f"{uname} 没有备注和昵称，无法在微信里搜索定位"}
-    kw = keyword.lower()
-    clash = [r for r in searchable if r[0] != uname
-             and (kw in (r[1] or "").lower() or kw in (r[2] or "").lower())]
+        return {"error": f"{uname} 没有备注和昵称，无法确认窗口标题"}
+    # No first-hit search. Similar titles are safe, identical titles are ambiguous.
+    def title_key(label):
+        # Swift compares canonically equivalent strings as equal.
+        return unicodedata.normalize("NFC", (label or "").strip().casefold())
+
+    kw = title_key(keyword)
+    clash = [r for r in searchable if r[0] != uname and kw in (title_key(r[1]), title_key(r[2]))]
     if clash:
-        return {"error": f"搜索「{keyword}」还会搜到其他联系人/群，首个结果不一定是目标，已拒绝发送",
+        return {"error": "多个联系人或群使用相同会话标题，无法核对收件人",
                 "conflicts": [{"username": r[0], "display": store.display(r[0])} for r in clash[:10]],
                 "hint": "可在微信里给目标设一个独有的备注名后重试"}
     return {"username": uname, "display": store.display(uname), "keyword": keyword,
             "is_group": store.is_group(uname)}
 
 
-def _run_cli(args_list, timeout=150):
+def _run_cli(args_list, timeout=150, *, payload=None):
     """调用 wechat-cli4x，返回其 stdout 最后一行的 JSON；失败返回 {"error": ...}。"""
     try:
-        r = subprocess.run([WECHAT_CLI] + list(args_list),
-                           capture_output=True, text=True, timeout=timeout, check=False)
+        cmd = BUNDLED_CLI if payload is not None else WECHAT_CLI
+        data = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        r = subprocess.run([cmd] + list(args_list), input=data, encoding="utf-8",
+                           capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return {"error": "wechat-cli4x 执行超时"}
     except (OSError, UnicodeError):
@@ -1408,18 +1240,19 @@ def _run_cli(args_list, timeout=150):
 
 def _msg_body(content):
     z = inflate_zstd(content)
-    return (z if z is not None else _as_text(content)).replace("\r\n", "\n").strip()
+    return (z if z is not None else _as_text(content)).replace("\r\n", "\n")
 
 
 def _find_sent(uname, text, since_ts, previous_id=0):
     """在目标会话表里找本人 since_ts 之后发出、正文一致的消息；找不到返回 None。"""
-    want = text.replace("\r\n", "\n").strip()
+    want = text.replace("\r\n", "\n")
     table = "Msg_" + hashlib.md5(uname.encode("utf-8")).hexdigest()
     con = _open_reader(MSG_DB)
     try:
         rows = con.execute(
             f'SELECT local_id, create_time, real_sender_id, message_content FROM "{table}" '
-            f'WHERE create_time >= ? AND local_id > ? ORDER BY create_time DESC, local_id DESC LIMIT 30',
+            f'WHERE create_time >= ? AND local_id > ? AND local_type = 1 '
+            f'ORDER BY create_time DESC, local_id DESC LIMIT 30',
             (since_ts, previous_id)).fetchall()
     except sqlite3.OperationalError as e:
         if "no such table" in str(e):
@@ -1435,7 +1268,7 @@ def _find_sent(uname, text, since_ts, previous_id=0):
 
 def _find_misdelivered(text, since_ts):
     """目标会话没找到时，扫全部会话看是否发错了地方。"""
-    want = text.replace("\r\n", "\n").strip()
+    want = text.replace("\r\n", "\n")
     con = _open_reader(MSG_DB)
     hits = []
     try:
@@ -1513,10 +1346,21 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
     target = _resolve_send_target(store, to)
     if "username" not in target:
         return {"sent": False, **target}
-    if dry_run is not False:
-        st = wechat_status()
-        return {**st, "sent": False, "dry_run": True, "target": target,
-                "note": "仅核对联系人和微信窗口状态，未切换会话或发送。"}
+    from full_mode import HINTS
+    payload = {"chat": target["keyword"], "text": text, "dry_run": dry_run is not False}
+    if payload["dry_run"]:
+        ui = _run_cli(["send-request"], timeout=30, payload=payload)
+        ready = (ui.get("state") == "preflight_ready" and ui.get("target_verified") is True
+                 and ui.get("dry_run") is True and ui.get("sent") is False and not ui.get("error"))
+        status = {"version": VERSION, "sent": False, "dry_run": True, "target": target,
+                  "send_busy": _send_busy(), "target_verified": ready}
+        if ready:
+            return {**status, "state": "preflight_ready", "route": ui.get("route"),
+                    "draft_checked": ui.get("draft_checked", False),
+                    "note": "目标窗口已核对，未输入或发送。实际发送前会重新检查窗口和草稿。"}
+        code = ui.get("error") or ui.get("detail") or "window_not_verified"
+        return {**status, "error": code, "state": code, "hint": HINTS.get(code) or SCREEN_HINTS.get(
+            code, "未能核对收件窗口。请检查窗口工具版本和微信状态。")}
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
     lock = os.fdopen(os.open(SEND_LOCK_FILE, flags, 0o600), "w")
     try:
@@ -1530,17 +1374,18 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
         if table:
             previous_id = store.msg.execute(f'SELECT max(local_id) FROM "{table}"').fetchone()[0] or 0
         since = int(time.time())
-        # UI 驱动：wechat-cli4x send（搜索回车流 + 输入框粘贴 + 回车发送 + 回显校验）
-        ui = _run_cli(["send", "--chat", target["keyword"], "--text", text,
-                       "--request-id", str(since)], timeout=150)
+        ui = _run_cli(["send-request"], timeout=30, payload=payload)
+        # Only the outer response describes the final outcome after database verification.
+        if ui.get("result") == "submitted":
+            ui = {key: ui[key] for key in ("result", "submitted", "route", "draft_verified") if key in ui}
         result = {"target": target, "ui": ui, "retry": False}
         echo_ok = ui.get("result") == "local_echo_confirmed"
-        detail = ui.get("detail")
-        # A missing echo is reported as "failed" by some CLI versions after Return.
-        aborted = ("wechat_not_running", "no_window", "search_box_focus_lost", "screenshot_failed",
-                   "header_verify_failed", "open_failed", "input_paste_failed")
-        if ui.get("result") == "failed" and detail in aborted:
-            result.update(sent=False, error=detail)
+        # Only a positive pre-submit abort means nothing was sent. A timeout,
+        # missing echo or malformed response can occur after Return.
+        if ui.get("submitted") is False:
+            code = ui.get("error") or ui.get("detail") or "send_aborted"
+            result.update(sent=False, error=code, state=code, hint=HINTS.get(code) or SCREEN_HINTS.get(
+                code, "未按发送键。请检查微信窗口和输入框。"))
         else:
             timeout = SEND_VERIFY_TIMEOUT if verify_timeout is None else verify_timeout
             if timeout > 0:
@@ -1549,12 +1394,15 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
             if result.get("verify", {}).get("found_in_other_chats"):
                 result.update(sent=None, error="send_outcome_unknown", hint="其他会话也出现了相同文本，请核实，勿重发。")
             elif echo_ok or verified:
-                result.update(sent=True, delivery_verified=False)
+                result.update(sent=True, delivery_verified=False,
+                              state="verified_local" if verified else "local_echo_confirmed")
                 if not verified:
                     result["note"] = "界面已回显，本地库尚未确认。"
             else:
                 result.update(sent=None, error="send_outcome_unknown",
                               hint="请先核对会话或本地记录，禁止自动重发。")
+        if result["sent"] is None:
+            result["state"] = "send_outcome_unknown"
         _audit(since, len(text), result["sent"])
         return result
     finally:
@@ -1630,7 +1478,7 @@ TOOLS = [
     },
     {
         "name": "wechat_send_message",
-        "description": ("给单个联系人或群发送纯文本。默认只预检收件人和微信状态。"
+        "description": ("给单个联系人或群发送纯文本。默认只核对收件人和目标窗口。发送不操作鼠标，会短暂切换焦点。主窗口不可核对时请双击会话打开独立窗口。"
                         "只有用户明确确认了收件人和全文才可传 dry_run=false。"
                         "同名或冲突会中止。sent=null 代表结果未知，须先核实，禁止自动重发。"
                         "本地回显和落库均不代表对方已读。"),
@@ -1750,6 +1598,8 @@ def wechat_status():
         status["hint"] = SCREEN_HINTS[state]
     if SCREEN_ONLY:
         return status
+    if state == "window_capture_blocked" and st.get("keyboard_send"):
+        status["hint"] = "主窗口无法读屏。发送可双击会话打开独立窗口，再对该收件人做预检。"
     sync_age = None
     try:
         u = os.path.join(PLAIN_DIR, ".updated")
@@ -1760,6 +1610,7 @@ def wechat_status():
     return {
         **status,
         "cli": WECHAT_CLI,
+        "keyboard_send": bool(st.get("keyboard_send")),
         "db_missing": [os.path.basename(f) for f in (MSG_DB, CONTACT_DB) if not os.path.isfile(f)],
         "db_synced_seconds_ago": sync_age,
         "db_path": MSG_DB,

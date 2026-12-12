@@ -196,17 +196,109 @@ class LocalTests(unittest.TestCase):
 
     def test_dry_run_default_and_lock_probe(self):
         self.lock.touch()
+        self._run_cli.return_value = {"state": "preflight_ready", "dry_run": True, "sent": False,
+                                      "target_verified": True, "route": "window_keyboard"}
         st = self.call("wechat_send_message", to="Beta", text="test")
         self.assertTrue(st["dry_run"])
         self.assertFalse(st["sent"])
         self.assertFalse(st["send_busy"])
-        self._run_cli.assert_called_once_with(["status"], timeout=30)
+        self.assertTrue(st["target_verified"])
+        self.assertFalse(st["draft_checked"])
+        self.assertEqual(st["route"], "window_keyboard")
+        self._run_cli.assert_called_once_with(["send-request"], timeout=30,
+                                              payload={"chat": "甲乙", "text": "test", "dry_run": True})
         self._maybe_sync.assert_not_called()
         with self.lock.open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertTrue(self.call("wechat_status")["send_busy"])
         self.assertFalse(self.call("wechat_status")["send_busy"])
         self.assertFalse(self.log.exists())
+
+    def test_preflight_requires_evidence_of_the_requested_window(self):
+        for ui in ({"state": "ready"}, {"state": "preflight_ready", "sent": False},
+                   {"error": "open_detached_chat", "submitted": False}):
+            self._run_cli.return_value = ui
+            result = server.call_tool("wechat_send_message", {"to": "Beta", "text": "test"})
+            self.assertFalse(result["sent"])
+            self.assertFalse(result["target_verified"])
+            self.assertIn("error", result)
+            if ui.get("error"):
+                self.assertIn("独立窗口", result["hint"])
+        self.assertFalse(self.log.exists())
+
+    def test_recipient_title_must_be_unique_not_a_substring_search(self):
+        self._run_cli.return_value = {"state": "preflight_ready", "target_verified": True,
+                                      "dry_run": True, "sent": False, "route": "window_keyboard"}
+        # "甲" and "甲乙" are distinct window titles.
+        self.assertTrue(self.call("wechat_send_message", to="a", text="test")["target_verified"])
+        self.execute(self.ct, [
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("other", "甲", "Other", "42")),
+        ])
+        result = server.call_tool("wechat_send_message", {"to": "a", "text": "test", "dry_run": False})
+        self.assertFalse(result["sent"])
+        self.assertIn("conflicts", result)
+        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertFalse(self.log.exists())
+
+    def test_equivalent_window_titles_are_ambiguous_even_with_explicit_id(self):
+        self.execute(self.ct, [
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("c1", "Café", "one", "99")),
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("c2", "Cafe\u0301", "two", "98")),
+        ])
+        result = server.call_tool("wechat_send_message", {"to": "c1", "text": "test", "dry_run": False})
+        self.assertIn("conflicts", result)
+        self._run_cli.assert_not_called()
+
+    def test_explicit_aborts_never_wait_resend_or_claim_success(self):
+        with patch.object(server, "_verify_sent") as verify:
+            for code in ("window_changed", "user_input_detected", "existing_draft", "clipboard_changed",
+                         "draft_not_verified", "window_not_verified", "open_detached_chat"):
+                self._run_cli.reset_mock()
+                self._run_cli.return_value = {"result": "failed", "error": code, "submitted": False}
+                r = server.call_tool("wechat_send_message", {"to": "Beta", "text": "hi", "dry_run": False})
+                self.assertFalse(r["sent"])
+                self.assertFalse(r["retry"])
+                self.assertEqual(r["error"], code)
+                self.assertTrue(r["hint"])
+                self._run_cli.assert_called_once_with(["send-request"], timeout=30,
+                                                      payload={"chat": "甲乙", "text": "hi", "dry_run": False})
+                verify.assert_not_called()
+        self.assertFalse(server._send_busy())
+
+    def test_submission_verified_by_new_outgoing_plain_text_only(self):
+        with patch.object(server.time, "time", return_value=500):
+            def simulate_submit(*args, **kwargs):
+                self.add("b", [(6, 500, "exact")])  # incoming
+                self.add("b", [(7, 500, "exact")], kind=3, sender=server.SELF_SENDER_ID)
+                self.add("b", [(8, 500, "exact ")], sender=server.SELF_SENDER_ID)
+                self.add("a", [(9, 500, "exact")], sender=server.SELF_SENDER_ID)
+                self.assertIsNone(server._find_sent("b", "exact", 500, 5))
+                self.add("b", [(10, 500, "exact")], sender=server.SELF_SENDER_ID)
+                return {"result": "submitted", "submitted": True, "sent": None, "draft_verified": True,
+                        "state": "send_outcome_unknown", "route": "window_keyboard"}
+            self._run_cli.side_effect = simulate_submit
+            result = self.call("wechat_send_message", to="Beta", text="exact", dry_run=False, verify_timeout=1)
+        self.assertTrue(result["sent"])
+        self.assertTrue(result["verify"]["verified"])
+        self.assertEqual(result["verify"]["local_id"], 10)
+        self.assertEqual(result["state"], "verified_local")
+        self.assertTrue(result["ui"]["draft_verified"])
+        self.assertNotIn("send_outcome_unknown", json.dumps(result))
+        self.assertFalse(result["delivery_verified"])
+        self.assertFalse(result["retry"])
+        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertIsNone(server._find_sent("b", "exact", 500, 10))
+
+    def test_timeout_checks_receipt_without_resubmitting(self):
+        self._run_cli.return_value = {"error": "timeout"}
+        with patch.object(server, "_verify_sent", return_value={"verified": False}) as verify:
+            res = server.call_tool("wechat_send_message", {"to": "Beta", "text": "hi", "dry_run": False})
+        self.assertIsNone(res["sent"])
+        self.assertFalse(res["retry"])
+        self.assertEqual(res["state"], "send_outcome_unknown")
+        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(verify.call_args.args[-1], 5)
 
     def test_unknown_echo_never_retries_and_redacts_audit(self):
         self._run_cli.return_value = {"result": "failed", "detail": "no_echo"}

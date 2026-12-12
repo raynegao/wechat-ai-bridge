@@ -1,34 +1,30 @@
-# wechat-cli（微信 4.x 适配版 CLI）
+# 微信 4.x 窗口工具
 
-让 AI（MCP 客户端）驱动本机微信 4.x（macOS）读聊天、发消息。
-上游 [OliviaY1/wechat-mcp-server](https://github.com/OliviaY1/wechat-mcp-server) + wechat-cli 依赖微信 3.8.10 英文版的 AX 树；微信 4.2.x 整个主进程只暴露 8 个 AX 节点，AX 方案失效。
-本适配版改用 **窗口截图 + Vision OCR + CGEvent 模拟键鼠** 驱动微信 4.x 中文 UI，不注入、不改微信本体。
+`src/wx4x/main.swift` 是 macOS 上的 Swift 命令行程序，沿用 [OliviaY1/wechat-mcp-server](https://github.com/OliviaY1/wechat-mcp-server) 的本机交互思路。主窗口阅读使用截图和 Vision OCR。独立聊天窗口发送使用 macOS 辅助功能和进程定向按键，无需移动或点击鼠标。
 
-## 组成（2026-12-02 整合后）
+## 编译和检查
 
-- `src/wx4x/main.swift` → 编译产物 `wechat-cli4x`：CLI 驱动，4 个子命令（status/chats/read/send），stdout 输出 JSON。
-- MCP 服务器已并入 `~/tools/wechat-ai-bridge/server.py`（v3 整合版，见该目录 README「发送消息」一节）。本目录不再有独立 MCP server（原 server.ts 已删）。
-- 窗口只读模式使用仓库中的 `bin/wechat-cli4x`，仅调用 `status` 和不带 `--chat` 的 `read`。见 [安装说明](../README.md#agent-install)。
-- 完整模式优先使用 `WECHAT_CLI` 指定的程序，其次为 `~/tools/wechat-cli/wechat-cli4x`，最后使用仓库自带的程序。
-
-## 编译
+在仓库根目录执行以下命令即可编译当前架构的副本，保留仓库内的通用程序。
 
 ```bash
-swiftc -O src/wx4x/main.swift -o wechat-cli4x
+mkdir -p work
+swiftc -O wechat-cli/src/wx4x/main.swift -o work/wechat-cli4x
+work/wechat-cli4x status
 ```
 
-## 用法
+分发版位于 `bin/wechat-cli4x`，支持 macOS 13 及以上的 Apple Silicon 和 Intel。窗口只读模式只调用 `status` 和不带会话参数的 `read`。其他读屏命令包括 `chats`、`read --chat <完整标题> --limit N` 和 `calibrate`。校准输出可能包含可见的聊天内容，请留在本机。
+
+## 无鼠标发送预检
+
+在微信左侧双击文件传输助手，保留独立聊天窗口。下面的命令只检查窗口，不切换焦点、写入草稿或发出消息。
 
 ```bash
-wechat-cli4x status                      # 微信是否运行 + 主窗口
-wechat-cli4x chats                       # 左面板会话列表（OCR 行聚类）
-wechat-cli4x read [--chat <聊天名>] [--limit N]   # 不带 --chat 读当前打开的会话
-wechat-cli4x send --chat <聊天名> --text <内容> [--request-id ID]
-wechat-cli4x status --debug-ocr [<聊天名>]        # dump 面板 OCR 行 / 搜索流探测，调布局用
+printf '%s\n' '{"chat":"文件传输助手","text":"发送预检","dry_run":true}' | bin/wechat-cli4x send-request
 ```
 
-## 已实机验证
+- `status` 的 `state` 反映主窗口读屏状态。`keyboard_send` 表示进程具备辅助功能权限。是否找到目标以单次预检为准。
+- `send-request` 通过标准输入接收 JSON。缺少明确的布尔值 `false` 时只预检。旧客户端的 `send` 命令也使用同一套窗口核对和按键逻辑。新客户端应使用标准输入，避免正文出现在进程参数中。
+- 实际发送请从 MCP 发起，先向机主确认收件人和全文。`--full` 使用 `portable` 命令并在 Mac 上额外确认。请保持回车发送设置，检查是否已有草稿或附件。
+- 独立窗口提交后，窗口程序不能单独确认结果。原版 MCP 还会核对本机新增的发出记录。遇到未知结果请先查看会话，勿重发。
 
-- 2026-12-02 17:31 干净测试消息成功发到文件传输助手（回显 + 落库双重确认）。
-- 已知限制：微信正被用户操作（打字/移窗）时点击粘贴会被打断，报 header_verify_failed；此时消息不会发出（粘贴校验不过不按回车）。
-- 布局常量在 `main.swift` 顶部（搜索框、输入框 y≈0.84、发送键、消息区/输入框 OCR 分区）。微信改版导致坐标失效时，用 `status --debug-ocr <聊天名>` 探测后改常量重编译。
+详见[安装说明](../README.md#agent-install)和[发送状态与处理](../README.md#send-status)。

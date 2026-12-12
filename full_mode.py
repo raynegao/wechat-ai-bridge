@@ -32,7 +32,7 @@ TOOLS = [
     tool("search_messages", "按关键词检索，指定会话时优先查微信界面。跨会话检索使用本人绑定的快照。",
          {**HISTORY, "query": STRING}, ["query"]),
     tool("list_chats", "列出已授权快照中的会话。未配置快照时无法枚举所有会话。", {"limit": LIMIT}),
-    tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。可选择左栏唯一同名的可见会话。默认只在当前会话预检。"
+    tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。默认只预检独立窗口或已打开的会话。发送不操作鼠标，会短暂切换焦点。"
          "实际发送会在本机显示收件人和全文供机主确认。结果未知时不要自动重发。",
          {"to": STRING, "text": {"type": "string", "minLength": 1, "maxLength": 4000},
           "dry_run": {"type": "boolean", "default": True}}, ["to", "text"], read=False),
@@ -40,10 +40,18 @@ TOOLS = [
 SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 HINTS = {
     "screen_permission_missing": "给启动 MCP 的应用开屏幕录制权限，退出并重开。",
-    "window_capture_blocked": "微信窗口不允许截图。可查询已绑定的快照，无法核对收件人时不自动发送。",
+    "window_capture_blocked": "微信窗口不允许截图。可查询已绑定的快照，发送时可双击会话打开独立窗口再预检。",
     "accessibility_missing": "给启动 MCP 的应用开辅助功能权限；不用授权完全磁盘访问。",
     "open_exact_chat": "请在微信手动打开目标并使用完整、唯一的会话标题。",
     "wechat_not_frontmost": "请将目标微信聊天窗口置于前台，操作期间不要切换窗口。",
+    "open_detached_chat": "无法核对主窗口。请在微信左侧双击收件人的会话，保留独立窗口，再做预检。",
+    "ambiguous_window": "存在多个同名微信窗口。请仅保留目标会话窗口。",
+    "window_minimized": "请展开目标会话的独立窗口，保持它在当前桌面。",
+    "window_not_verified": "无法核对窗口。请确认会话标题完整、唯一，独立窗口在当前桌面可见。",
+    "window_changed": "微信焦点或会话已切换，已中止。请检查是否留有草稿。",
+    "editor_unavailable": "请在独立聊天窗口中选中空白的消息输入框。",
+    "user_input_detected": "检测到键盘或鼠标操作，已中止。请先核对是否留有草稿。",
+    "clipboard_changed": "剪贴板在操作中发生变化，已中止。请先检查输入框。",
     "existing_draft": "已保留当前草稿。请本人处理后再发送。",
     "draft_not_verified": "未按发送键。请本人检查输入框中可能留下的草稿。",
     "send_outcome_unknown": "发送结果未知。请先在微信里查看，不要自动重发。",

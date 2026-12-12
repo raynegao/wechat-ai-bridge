@@ -1,10 +1,10 @@
 // wechat-cli4x — WeChat 4.x (中文 UI) driver via screenshot + OCR + CGEvent.
-// Adapted from OliviaY1/wechat-cli for WeChat 4.2.x which exposes no AX tree.
+// Adapted from OliviaY1/wechat-cli for WeChat 4.2.x with limited accessibility support.
 // Usage:
 //   wechat-cli4x status
 //   wechat-cli4x chats
 //   wechat-cli4x read [--chat <name>] [--limit N]
-//   wechat-cli4x send --chat <name> --text <text> [--request-id ID]
+//   wechat-cli4x send-request  (JSON on stdin, defaults to dry run)
 // All output is JSON on stdout; diagnostics on stderr.
 
 import AppKit
@@ -37,8 +37,6 @@ struct Line {
 struct L {
     struct Point { let x: Double; let yTop: Double }  // yTop = 距窗口顶部比例
     static let searchBox = Point(x: 0.17, yTop: 0.045)      // 左上「搜索」框点击点
-    static let searchClear = Point(x: 0.32, yTop: 0.045)    // 搜索框内 × 按钮
-    static let titleBar = Point(x: 0.55, yTop: 0.012)       // 标题栏（激活窗口用）
     static let inputBox = Point(x: 0.60, yTop: 0.84)        // 聊天文本输入框（在底部图标条上方）
     static let searchZoneX: ClosedRange<Double> = 0.05...0.30   // 搜索框 OCR 区
     static let searchZoneY: ClosedRange<Double> = 0.88...1.00   // (bottom-origin)
@@ -51,8 +49,6 @@ struct L {
     static let echoZoneY: ClosedRange<Double> = 0.22...0.93     // 回显验证区
     static let inputZoneY: ClosedRange<Double> = 0.10...0.22    // 输入框残留区（bottom-origin）
     static let readZoneY: ClosedRange<Double> = 0.06...0.92     // read 消息行区
-    static let fuzzyHeader = 0.5
-    static let fuzzyRow = 0.45
 }
 
 // MARK: - WeChat app + window
@@ -146,22 +142,6 @@ func screenPoint(_ win: Win, nx: Double, nyTop: Double) -> CGPoint {
     CGPoint(x: win.bounds.origin.x + nx * win.bounds.width,
             y: win.bounds.origin.y + nyTop * win.bounds.height)
 }
-func click(_ win: Win, nx: Double, nyTop: Double) {
-    let p = screenPoint(win, nx: nx, nyTop: nyTop)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-    wait(60)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-}
-func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
-    let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)
-    d?.flags = flags
-    d?.post(tap: .cghidEventTap)
-    wait(40)
-    let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
-    u?.flags = flags
-    u?.post(tap: .cghidEventTap)
-}
-
 final class Clip {
     private let pb = NSPasteboard.general
     private var saved: [NSPasteboardItem] = []
@@ -172,7 +152,14 @@ final class Clip {
             return ni
         }
     }
-    func set(_ s: String) { pb.clearContents(); pb.setString(s, forType: .string) }
+    func set(_ s: String) {
+        let item = NSPasteboardItem()
+        item.setString(s, forType: .string)
+        item.setData(Data(), forType: .init("org.nspasteboard.TransientType"))
+        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        pb.clearContents()
+        pb.writeObjects([item])
+    }
     func restore() {
         pb.clearContents()
         if !saved.isEmpty { pb.writeObjects(saved) }
@@ -185,19 +172,6 @@ final class Clip {
 func hasSearchBox(_ lines: [Line]) -> Bool {
     lines.contains { $0.text.contains("搜索") && $0.x < 0.40 && $0.y > 0.90 }
 }
-func bigrams(_ s: String) -> Set<String> {
-    let a = Array(s)
-    var set = Set<String>()
-    guard a.count >= 2 else { return set }
-    for i in 0..<(a.count - 1) { set.insert(String(a[i...i + 1])) }
-    return set
-}
-func fuzzy(_ a: String, _ b: String) -> Double {
-    let A = bigrams(a), B = bigrams(b)
-    guard !A.isEmpty, !B.isEmpty else { return 0 }
-    return Double(A.intersection(B).count) / Double(A.union(B).count)
-}
-
 // right panel header (open chat title), y near top
 func headerText(_ lines: [Line]) -> String {
     lines.filter { L.headerZoneX.contains($0.x) && L.headerZoneY.contains($0.y) }
@@ -205,14 +179,6 @@ func headerText(_ lines: [Line]) -> String {
         .map(\.text)
         .joined(separator: " ")
 }
-func headerMatches(_ header: String, _ name: String) -> Bool {
-    let a = header.replacingOccurrences(of: " ", with: "")
-    let b = name.replacingOccurrences(of: " ", with: "")
-    guard !a.isEmpty else { return false }
-    if a.contains(b) || b.hasPrefix(String(a.prefix(min(6, a.count)))) { return true }
-    return fuzzy(a, b) >= L.fuzzyHeader
-}
-
 // chat list rows (left panel): time lines (x>=0.29) anchor each row;
 // name = x<0.29 line nearest the anchor; preview = lines below name until next row.
 func listRows(_ lines: [Line]) -> [[String: String]] {
@@ -268,34 +234,6 @@ func listRows(_ lines: [Line]) -> [[String: String]] {
     return entries.map { ["name": $0.name, "preview": $0.preview] }
 }
 
-// search box region text (top-left box, bottom-origin y ~0.90-1.0)
-func searchBoxText(_ lines: [Line]) -> String {
-    lines.filter { L.searchZoneX.contains($0.x) && L.searchZoneY.contains($0.y) }
-        .sorted { $0.x < $1.x }
-        .map(\.text)
-        .joined(separator: " ")
-}
-
-// search result row matching a chat name — removed after 2026-12-02 17:54:52
-// incident: clicking rows in the list is unsafe (can hit a real chat row).
-// openChat now relies on Enter auto-opening the first search result and
-// aborts on header mismatch instead.
-
-// sent-message verification: echo in message area AND input box cleared
-// input box bottom-origin y ~0.14-0.20 (y-top ~0.80-0.86); message area above it
-// (sent message text observed as low as bottom-origin y=0.25)
-func messageArea(_ lines: [Line], _ text: String) -> (echo: Bool, inputCleared: Bool) {
-    let tail = String(text.trimmingCharacters(in: .whitespacesAndNewlines).suffix(6))
-    var echo = false
-    var inputCleared = true
-    for l in lines {
-        guard L.msgZoneX.contains(l.x) else { continue }
-        if L.echoZoneY.contains(l.y) && l.text.contains(tail) { echo = true }
-        if L.inputZoneY.contains(l.y) && l.text.contains(tail) { inputCleared = false }
-    }
-    return (echo, inputCleared)
-}
-
 // input box region: bottom-origin y in [0.10, 0.22]
 func inputAreaText(_ lines: [Line]) -> String {
     lines.filter { L.msgZoneX.contains($0.x) && L.inputZoneY.contains($0.y) }
@@ -304,121 +242,9 @@ func inputAreaText(_ lines: [Line]) -> String {
         .joined(separator: " ")
 }
 
-// MARK: - flows
-
-// Ensure the left panel shows the normal chat list (search box empty).
-// After the search-Enter navigation the left panel stays on the results page;
-// this restores it. Best-effort: verify via OCR, at most two attempts.
-func normalizeToList(_ win: Win) {
-    func searchBoxEmpty(_ lines: [Line]) -> Bool {
-        lines.contains { $0.text.contains("搜索") && $0.x < 0.40 && $0.y > 0.90 }
-    }
-    for attempt in 1...2 {
-        if let cg = screenshot(win), searchBoxEmpty(ocr(cg)) { return }
-        if attempt == 1 {
-            click(win, nx: L.searchBox.x, nyTop: L.searchBox.yTop)
-            wait(250)
-            key(0, flags: .maskCommand)
-            wait(120)
-            key(51)
-            wait(200)
-            key(53)  // Esc
-            wait(600)
-        } else {
-            // try the clear (×) button at the right edge of the search box
-            click(win, nx: L.searchClear.x, nyTop: L.searchClear.yTop)
-            wait(600)
-        }
-    }
-}
-
-func openChat(_ win: Win, name: String) -> [String: Any]? {
-    // nil = ok; non-nil = failure
-    // already open?
-    if let cg = screenshot(win) {
-        let lines = ocr(cg)
-        if headerMatches(headerText(lines), name) { return nil }
-        guard hasSearchBox(lines) else { return ["error": "logged_out_or_not_on_chats_tab"] }
-    } else {
-        return ["error": "screenshot_failed"]
-    }
-    // click search box, select-all, paste name
-    click(win, nx: L.searchBox.x, nyTop: L.searchBox.yTop)
-    wait(250)
-    key(0, flags: .maskCommand)  // Cmd+A
-    wait(120)
-    let clip = Clip()
-    clip.save()
-    clip.set(name)
-    key(9, flags: .maskCommand)  // Cmd+V
-    wait(500)
-    // VERIFY the paste landed in the SEARCH BOX before pressing Enter.
-    // Without this check a stolen focus turns paste+Enter into a real message
-    // sent to whatever chat input had focus (2026-12-02 17:54:52 incident).
-    var focusOK = false
-    if let cgv = screenshot(win) {
-        let box = searchBoxText(ocr(cgv))
-        focusOK = box.contains(name) || (name.contains(box) && box.count >= 2) || fuzzy(box, name) >= L.fuzzyHeader
-        if !focusOK {
-            // remove our paste residue from wherever it landed, then abort safely
-            key(0, flags: .maskCommand)
-            wait(100)
-            key(51)  // Delete
-            wait(100)
-            key(53)  // Esc — do NOT press Enter
-            clip.restore()
-            return ["error": "search_box_focus_lost", "search_box": box]
-        }
-    } else {
-        clip.restore()
-        key(53)
-        return ["error": "screenshot_failed"]
-    }
-    key(36)  // Enter -> opens the first result in the right panel
-    wait(1600)
-    clip.restore()
-    guard let cg2 = screenshot(win) else { return ["error": "screenshot_failed"] }
-    let lines2 = ocr(cg2)
-    if headerMatches(headerText(lines2), name) { return nil }
-    // do NOT click rows in the list (could hit a real chat row); abort safely
-    key(53)  // Esc to close search
-    return ["error": "header_verify_failed", "header": headerText(lines2)]
-}
-
 // MARK: - commands
 
 func cmdStatus() {
-    if args.contains("--debug-ocr") {
-        guard let win = wechatWindows().first, let cg = screenshot(win) else {
-            out(["error": "no_window_or_screenshot_failed"]); return
-        }
-        if let i = args.firstIndex(of: "--debug-ocr"), i + 1 < args.count {
-            // search-flow probe: click box, paste name, dump what the dropdown shows
-            let name = args[i + 1]
-            click(win, nx: L.searchBox.x, nyTop: L.searchBox.yTop)
-            wait(250)
-            key(0, flags: .maskCommand)
-            wait(120)
-            let clip = Clip()
-            clip.save()
-            clip.set(name)
-            key(9, flags: .maskCommand)
-            wait(500)
-            if args.contains("--enter") { key(36); wait(1600) } else { wait(1600) }
-            clip.restore()
-            if let cg2 = screenshot(win) {
-                let lines = ocr(cg2).filter { $0.x >= 0.02 && $0.x <= 0.995 && $0.y >= 0.005 && $0.y <= 0.995 }
-                    .sorted { $0.y > $1.y }
-                out(["lines": lines.map { ["text": $0.text, "x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] }])
-                key(53)
-            } else { out(["error": "screenshot_failed"]) }
-            return
-        }
-        let lines = ocr(cg).filter { $0.x >= 0.02 && $0.x <= 0.995 && $0.y >= 0.005 && $0.y <= 0.995 }
-            .sorted { $0.y > $1.y }
-        out(["lines": lines.map { ["text": $0.text, "x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] }])
-        return
-    }
     guard wechatApp() != nil else {
         out(["state": "wechat_not_running", "wechat_running": false]); return
     }
@@ -436,7 +262,7 @@ func cmdStatus() {
     } else {
         state = captureError(win)
     }
-    out(["state": state, "wechat_running": true,
+    out(["state": state, "wechat_running": true, "keyboard_send": AXIsProcessTrusted(),
          "window": ["x": win.bounds.origin.x, "y": win.bounds.origin.y,
                     "width": win.bounds.width, "height": win.bounds.height]])
 }
@@ -444,9 +270,9 @@ func cmdStatus() {
 func cmdChats() {
     guard wechatApp() != nil else { out(["error": "wechat_not_running"]); return }
     guard let win = wechatWindows().first else { out(["error": "no_window"]); return }
-    normalizeToList(win)
-    guard let cg = screenshot(win) else { out(["error": "screenshot_failed"]); return }
+    guard let cg = screenshot(win) else { out(["error": captureError(win)]); return }
     let lines = ocr(cg)
+    guard !lines.isEmpty else { out(["error": win.sharingDisabled ? captureError(win) : "no_visible_text"]); return }
     guard hasSearchBox(lines) else { out(["error": "logged_out_or_not_on_chats_tab"]); return }
     var chats: [[String: String]] = []
     for row in listRows(lines) {
@@ -458,8 +284,10 @@ func cmdChats() {
 func cmdRead(chat: String?, limit: Int) {
     guard wechatApp() != nil else { out(["error": "wechat_not_running"]); return }
     guard let win = wechatWindows().first else { out(["error": "no_window"]); return }
-    if let c = chat {
-        if let err = openChat(win, name: c) { out(err); return }
+    if let c = chat, let app = wechatApp() {
+        do { try ensureChat(app, win, c, maySelect: true) }
+        catch let err as UIProblem { out(["error": err.code]); return }
+        catch { out(["error": "open_exact_chat"]); return }
     }
     // Read the title and messages from the same frame, even if the user switches chats.
     guard let cg = screenshot(win) else { out(["error": captureError(win)]); return }
@@ -469,7 +297,7 @@ func cmdRead(chat: String?, limit: Int) {
     }
     let header = headerText(lines)
     guard !header.isEmpty else { out(["error": "no_open_chat"]); return }
-    if let c = chat, !headerMatches(header, c) {
+    if let c = chat, strictText(header) != strictText(c) {
         out(["error": "header_verify_failed"]); return
     }
     out(["chat": chat ?? header, "messages": Array(visibleMessages(lines).suffix(max(1, limit)))])
@@ -501,78 +329,6 @@ func visibleMessages(_ lines: [Line]) -> [[String: String]] {
         }
     }
     return msgs
-}
-
-func cmdSend(chat: String, text: String, requestId: String?) {
-    guard wechatApp() != nil else { out(["result": "failed", "detail": "wechat_not_running"]); return }
-    guard let win = wechatWindows().first else { out(["result": "failed", "detail": "no_window"]); return }
-    let prevFront = NSWorkspace.shared.frontmostApplication
-    wechatApp()?.activate(options: [.activateAllWindows])
-    wait(500)
-    // tap title bar once to make sure the window is in front (harmless click)
-    click(win, nx: L.titleBar.x, nyTop: L.titleBar.yTop)
-    wait(300)
-    if let err = openChat(win, name: chat) {
-        prevFront?.activate()
-        out(["result": "failed", "detail": err["error"] as? String ?? "open_failed", "request_id": requestId ?? ""])
-        return
-    }
-    // click input box (WeChat 4.2.1: input area sits ABOVE the bottom icon bar)
-    click(win, nx: L.inputBox.x, nyTop: L.inputBox.yTop)
-    wait(300)
-    let clip = Clip()
-    clip.save()
-    clip.set(text)
-    key(9, flags: .maskCommand)  // Cmd+V
-    wait(350)
-    // verify the text actually landed in the input box before sending
-    let tail = String(text.trimmingCharacters(in: .whitespacesAndNewlines).suffix(6))
-    var pastedOK = false
-    if let cgV = screenshot(win) {
-        pastedOK = inputAreaText(ocr(cgV)).contains(tail) ||
-            inputAreaText(ocr(cgV)).replacingOccurrences(of: " ", with: "").contains(tail.replacingOccurrences(of: " ", with: ""))
-    }
-    if args.contains("--dry-run") {
-        if let cg = screenshot(win) {
-            let lines = ocr(cg).filter { $0.x >= L.msgZoneX.lowerBound && $0.y >= L.readZoneY.lowerBound && $0.y <= 0.28 }
-                .sorted { $0.y > $1.y }
-            out(["dry_run": true, "pasted": pastedOK,
-                 "lines": lines.map { ["text": $0.text, "x": $0.x, "y": $0.y] }])
-        } else { out(["dry_run": true, "error": "screenshot_failed"]) }
-        // clear input box so nothing is left behind
-        key(0, flags: .maskCommand)
-        wait(120)
-        key(51)
-        wait(200)
-        clip.restore()
-        prevFront?.activate()
-        return
-    }
-    guard pastedOK else {
-        // do NOT send: clear whatever landed, restore, fail
-        key(0, flags: .maskCommand)
-        wait(120)
-        key(51)
-        wait(200)
-        clip.restore()
-        prevFront?.activate()
-        out(["result": "failed", "detail": "input_paste_failed", "request_id": requestId ?? ""])
-        return
-    }
-    key(36)  // Return sends
-    wait(1100)
-    clip.restore()
-    var result = "unknown"
-    var detail = "echo_not_verified"
-    if let cg = screenshot(win) {
-        let lines = ocr(cg)
-        let (echo, cleared) = messageArea(lines, text)
-        if echo && cleared { result = "local_echo_confirmed"; detail = "" }
-        else if echo { detail = "echo_seen_input_not_cleared" }
-        else { result = "failed"; detail = "no_echo" }
-    }
-    prevFront?.activate()
-    out(["result": result, "detail": detail, "request_id": requestId ?? ""])
 }
 
 // MARK: - Portable UI commands. Inputs come over stdin and only the chosen chat is read.
@@ -630,13 +386,7 @@ func bringFront(_ app: NSRunningApplication) throws {
 
 func targetKey(_ app: NSRunningApplication, _ win: Win, _ code: CGKeyCode, _ flags: CGEventFlags = []) throws {
     try requireFront(app, win)
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
-    else { throw UIProblem("event_unavailable") }
-    for e in [down, up] {
-        e.flags = flags
-        e.postToPid(app.processIdentifier)
-    }
+    try processKey(app, code, flags)
 }
 
 func targetClick(_ app: NSRunningApplication, _ win: Win, _ point: CGPoint) throws {
@@ -644,8 +394,10 @@ func targetClick(_ app: NSRunningApplication, _ win: Win, _ point: CGPoint) thro
     guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point,
                              mouseButton: .left), let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
                              mouseCursorPosition: point, mouseButton: .left) else { throw UIProblem("event_unavailable") }
-    // Route pointer events through WindowServer for window-local hit testing.
-    down.post(tap: .cghidEventTap); wait(45); up.post(tap: .cghidEventTap)
+    // Used only when selecting a visible history row. Never move the system cursor.
+    down.postToPid(app.processIdentifier)
+    wait(45)
+    up.postToPid(app.processIdentifier)
 }
 
 // Use a unique, visible conversation row only. Never press Return in global search.
@@ -726,8 +478,240 @@ func approveSend(_ chat: String, _ text: String) -> Bool {
     return alert.runModal() == .alertSecondButtonReturn
 }
 
-func portableSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
-                  _ text: String, dry: Bool) throws -> Reply {
+// MARK: - Independent chat windows. The AX + WindowServer identity remains
+// available even when WeChat does not share the pixels of the main window.
+func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
+    else { return nil }
+    return value
+}
+
+func axText(_ element: AXUIElement, _ attribute: String) -> String {
+    axValue(element, attribute) as? String ?? ""
+}
+
+let physicalActions: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+func hardwareInput() -> [UInt32] {
+    physicalActions.map {
+        CGEventSource.counterForEventType(.hidSystemState, eventType: $0)
+    }
+}
+
+func exactWindowTitle(_ value: String, _ target: String) -> Bool {
+    !target.isEmpty && !["微信", "微信 (WeChat)", "WeChat", "Weixin", "设置", "聊天记录"].contains(target)
+        && value.precomposedStringWithCanonicalMapping == target.precomposedStringWithCanonicalMapping
+}
+
+struct ChatWindow {
+    let app: NSRunningApplication
+    let owner: AXUIElement
+    let window: AXUIElement
+    let id: CGWindowID
+    let title: String
+
+    static func locate(_ app: NSRunningApplication, title: String) throws -> ChatWindow? {
+        guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
+        let owner = AXUIElementCreateApplication(app.processIdentifier)
+        let all = axValue(owner, "AXWindows") as? [AXUIElement] ?? []
+        let matches = all.filter { exactWindowTitle(axText($0, "AXTitle"), title) &&
+            axText($0, "AXSubrole") == "AXStandardWindow" }
+        guard !matches.isEmpty else { return nil }
+        guard matches.count == 1, let window = matches.first else { throw UIProblem("ambiguous_window") }
+        guard axValue(window, "AXMinimized") as? Bool == false else { throw UIProblem("window_minimized") }
+        let ids = matchingIDs(app, title)
+        guard ids.count == 1, let id = ids.first else { throw UIProblem("window_not_verified") }
+        return ChatWindow(app: app, owner: owner, window: window, id: id, title: title)
+    }
+
+    private static func matchingIDs(_ app: NSRunningApplication, _ title: String) -> [CGWindowID] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String:Any]] ?? []
+        return info.compactMap { item in
+            guard item[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
+                  item[kCGWindowLayer as String] as? Int == 0,
+                  let name = item[kCGWindowName as String] as? String,
+                  exactWindowTitle(name, title) else { return nil }
+            return item[kCGWindowNumber as String] as? CGWindowID
+        }
+    }
+
+    func verify(_ input: [UInt32]) throws {
+        guard app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let focused = axValue(owner, "AXFocusedWindow"), CFEqual(focused, window),
+              let main = axValue(owner, "AXMainWindow"), CFEqual(main, window),
+              exactWindowTitle(axText(window, "AXTitle"), title),
+              Self.matchingIDs(app, title) == [id],
+              (axValue(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty
+        else { throw UIProblem("window_changed") }
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+    }
+
+    // Only the intended process receives the keystroke. Never post global input.
+    func key(_ code: CGKeyCode, _ input: [UInt32], _ flags: CGEventFlags = []) throws {
+        try verify(input)
+        try processKey(app, code, flags)
+    }
+
+    // Consult WeChat's own Edit menu after selecting the current editor contents.
+    // Unknown, disabled or contradictory menu states cannot authorize submission.
+    func editorActions() throws -> [String: AXUIElement] {
+        guard let bar = axValue(owner, "AXMenuBar") else { throw UIProblem("editor_unavailable") }
+        let items = axValue(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []
+        var actions: [String: AXUIElement] = [:]
+        // WeChat 4.2 puts Select All under File and Copy/Cut under Edit.
+        let titles = ["A": ["全选", "Select All"], "C": ["拷贝", "复制", "Copy"], "X": ["剪切", "Cut"]]
+        for item in items where ["文件", "File", "编辑", "Edit"].contains(axText(item, "AXTitle")) {
+            for menu in axValue(item, "AXChildren") as? [AXUIElement] ?? [] {
+                for action in axValue(menu, "AXChildren") as? [AXUIElement] ?? [] {
+                    let shortcut = axText(action, "AXMenuItemCmdChar").uppercased()
+                    if titles[shortcut]?.contains(axText(action, "AXTitle")) == true {
+                        actions[shortcut] = action
+                    }
+                }
+            }
+        }
+        guard actions.count == 3 else { throw UIProblem("editor_unavailable") }
+        return actions
+    }
+}
+
+func processKey(_ app: NSRunningApplication, _ code: CGKeyCode, _ flags: CGEventFlags = []) throws {
+    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+    else { throw UIProblem("event_unavailable") }
+    for event in [down, up] {
+        event.flags = flags
+        event.postToPid(app.processIdentifier)
+    }
+}
+
+func restoreFront(_ previous: NSRunningApplication?, from app: NSRunningApplication) {
+    // Respect an intentional switch to another application.
+    if let previous = previous, !previous.isTerminated, previous != app, app.isActive {
+        if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: previous) }
+        _ = previous.activate(options: [])
+    }
+}
+
+func enabled(_ actions: [String: AXUIElement], _ name: String) throws -> Bool {
+    guard let element = actions[name], let value = axValue(element, "AXEnabled") as? Bool
+    else { throw UIProblem("editor_unavailable") }
+    return value
+}
+
+func idleInput() throws -> [UInt32] {
+    let deadline = Date(timeIntervalSinceNow: 4)
+    repeat {
+        let idle = physicalActions.allSatisfy {
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > 0.45
+        }
+        let held = CGEventSource.flagsState(.hidSystemState).intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand])
+        let dragging = [CGMouseButton.left, .right, .center].contains {
+            CGEventSource.buttonState(.hidSystemState, button: $0)
+        }
+        if idle && held.isEmpty && !dragging { return hardwareInput() }
+        wait(100)
+    } while Date() < deadline
+    throw UIProblem("user_input_detected")
+}
+
+func keyboardSend(_ target: ChatWindow, text: String) throws -> Reply {
+    let app = target.app
+    let input = try idleInput()
+    if !app.isActive {
+        if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: app) }
+        _ = app.activate(options: [])
+        let deadline = Date(timeIntervalSinceNow: 1.0)
+        while !app.isActive && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
+    }
+    guard app.isActive, hardwareInput() == input else { throw UIProblem("wechat_not_frontmost") }
+    if let current = axValue(target.owner, "AXFocusedWindow"), !CFEqual(current, target.window) {
+        guard let bar = axValue(target.owner, "AXMenuBar") else { throw UIProblem("window_not_verified") }
+        var entries: [AXUIElement] = []
+        for item in axValue(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []
+                where ["窗口", "Window"].contains(axText(item, "AXTitle")) {
+            for menu in axValue(item, "AXChildren") as? [AXUIElement] ?? [] {
+                entries += (axValue(menu, "AXChildren") as? [AXUIElement] ?? []).filter {
+                    exactWindowTitle(axText($0, "AXTitle"), target.title) && axText($0,"AXMenuItemCmdChar").isEmpty
+                }
+            }
+        }
+        guard app.isActive, hardwareInput() == input, entries.count == 1,
+              AXUIElementPerformAction(entries[0], "AXPress" as CFString) == .success
+        else { throw UIProblem("window_not_verified") }
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.20))
+    try target.verify(input)
+    let actions = try target.editorActions()
+    guard try enabled(actions, "A") else { throw UIProblem("editor_unavailable") }
+    try target.key(0, input, .maskCommand)  // select all, no deletion
+    wait(120)
+    let occupied = try enabled(actions, "C") || enabled(actions, "X")
+    try target.key(124, input)  // collapse selection before inserting anything
+    guard !occupied else { throw UIProblem("existing_draft") }
+
+    let board = NSPasteboard.general
+    let originalVersion = board.changeCount
+    let clip = Clip()
+    clip.save()
+    try target.verify(input)
+    guard board.changeCount == originalVersion else { throw UIProblem("clipboard_changed") }
+    clip.set(text)
+    var ownedVersion = board.changeCount
+    defer {
+        if board.changeCount == ownedVersion { clip.restore() }
+    }
+    guard board.string(forType: .string) == text else { throw UIProblem("clipboard_changed") }
+    try target.key(9, input, .maskCommand)
+    wait(165)
+    try target.key(0, input, .maskCommand)
+    wait(125)
+    guard try enabled(actions, "C"), try enabled(actions, "X") else { throw UIProblem("draft_not_verified") }
+    guard board.changeCount == ownedVersion else { throw UIProblem("clipboard_changed") }
+    try target.key(8, input, .maskCommand)
+    for _ in 0..<18 {
+        wait(30)
+        if board.changeCount != ownedVersion && board.string(forType: .string) != nil { break }
+    }
+    let copiedVersion = board.changeCount
+    let draft = board.string(forType: .string)
+    guard copiedVersion != ownedVersion, draft == text, board.changeCount == copiedVersion
+    else { throw UIProblem("draft_not_verified") }
+    ownedVersion = copiedVersion
+    guard board.pasteboardItems?.count == 1,
+          board.availableType(from: [.fileURL, .tiff, .png]) == nil
+    else { throw UIProblem("draft_not_verified") }
+    try target.key(124, input)
+    wait(65)
+    guard board.changeCount == ownedVersion else { throw UIProblem("clipboard_changed") }
+    try target.key(36, input)   // sole submit point, after exact title and full draft check
+    wait(180)
+    // An empty editor alone cannot prove delivery. The MCP checks the new DB row.
+    return ["result":"submitted", "state":"send_outcome_unknown", "sent":NSNull(), "submitted":true,
+            "retry":false, "route":"window_keyboard", "draft_verified":true]
+}
+
+// No send path clicks a point, moves the pointer, or searches an unknown chat.
+func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
+                 _ text: String, dry: Bool, confirm: Bool) throws -> Reply {
+    guard !strictText(chat).isEmpty, !strictText(text).isEmpty, text.count <= 4000,
+          !text.contains("\0") else { throw UIProblem("invalid_send_request") }
+    let previous = NSWorkspace.shared.frontmostApplication
+    defer { if !dry { restoreFront(previous, from: app) } }
+    if let target = try ChatWindow.locate(app, title: chat) {
+        if dry {
+            return ["state":"preflight_ready", "route":"window_keyboard", "dry_run":true,
+                    "sent":false, "target_verified":true, "draft_checked":false]
+        }
+        if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
+        return try keyboardSend(target, text: text)
+    }
+    // Main-window fallback is restricted to the already open, exactly matched chat.
+    // It may be unavailable on versions of WeChat which suppress screen sharing.
+
     func usable() throws -> [Line] {
         let lines = try checkedFrame(win, chat: chat)
         guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
@@ -736,35 +720,53 @@ func portableSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
         }
         return lines
     }
-    try ensureChat(app, win, chat, maySelect: !dry)
-    _ = try usable()
-    if dry { return ["state": "preflight_ready", "dry_run": true, "sent": false] }
-    guard approveSend(chat, text) else { return ["state": "cancelled", "sent": false] }
+    do { _ = try usable() }
+    catch let error as UIProblem where ["window_capture_blocked", "open_exact_chat", "no_visible_text",
+                                        "screenshot_failed", "screen_permission_missing"].contains(error.code) {
+        throw UIProblem("open_detached_chat")
+    }
+    if dry { return ["state":"preflight_ready", "dry_run":true, "sent":false, "route":"main_keyboard",
+                     "target_verified":true, "draft_checked":true] }
+    if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
+    let input = try idleInput()
     try bringFront(app)
     let before = try usable()
-    let point = screenPoint(win, nx: L.inputBox.x, nyTop: L.inputBox.yTop)
-    try targetClick(app, win, point)
-    wait(200)
-    _ = try usable()
+    guard input == hardwareInput() else { throw UIProblem("user_input_detected") }
     // If focus or OCR fails after paste, leave the draft for inspection. Never select-all/delete it.
     let clip = Clip()
-    clip.save(); clip.set(text)
+    let originalVersion = NSPasteboard.general.changeCount
+    clip.save()
+    guard NSPasteboard.general.changeCount == originalVersion else { throw UIProblem("clipboard_changed") }
+    guard input == hardwareInput() else { throw UIProblem("user_input_detected") }
+    try requireFront(app, win)
+    clip.set(text)
     let version = NSPasteboard.general.changeCount
     defer { if NSPasteboard.general.changeCount == version { clip.restore() } }
+    guard NSPasteboard.general.string(forType: .string) == text else { throw UIProblem("clipboard_changed") }
     try targetKey(app, win, 9, .maskCommand)
     wait(350)
     let pasted = try checkedFrame(win, chat: chat)
     guard inputAreaText(pasted).precomposedStringWithCanonicalMapping == text.precomposedStringWithCanonicalMapping
     else { throw UIProblem("draft_not_verified") }
+    guard input == hardwareInput() else { throw UIProblem("user_input_detected") }
+    guard NSPasteboard.general.changeCount == version else { throw UIProblem("clipboard_changed") }
     try targetKey(app, win, 36)
     wait(850)
     // After Return the outcome may be unknown. No retry, even on loss of focus or capture failure.
     let oldCount = visibleMessages(before).filter { $0["text"] == text }.count
     if let after = try? checkedFrame(win, chat: chat), inputAreaText(after).isEmpty,
        visibleMessages(after).filter({ $0["text"] == text }).count > oldCount {
-        return ["state": "local_echo_confirmed", "sent": true, "delivery_verified": false]
+        return ["result":"local_echo_confirmed", "state":"local_echo_confirmed", "sent":true,
+                "delivery_verified":false, "route":"main_keyboard", "retry":false]
     }
-    return ["state": "send_outcome_unknown", "sent": NSNull(), "retry": false]
+    return ["result":"submitted", "state":"send_outcome_unknown", "sent":NSNull(), "submitted":true,
+            "route":"main_keyboard", "retry":false]
+}
+
+// Fail closed for missing flags, strings and JSON numbers (0 bridges to Bool in Swift).
+func explicitlyLive(_ payload: Reply) -> Bool {
+    guard let flag = payload["dry_run"] as? NSNumber else { return false }
+    return CFGetTypeID(flag) == CFBooleanGetTypeID() && !flag.boolValue
 }
 
 func portableCommand(_ payload: Reply) throws -> Reply {
@@ -778,7 +780,7 @@ func portableCommand(_ payload: Reply) throws -> Reply {
             state = lines.isEmpty ? (win.sharingDisabled ? captureError(win) : "no_visible_text") :
                 (hasSearchBox(lines) ? "ready" : "logged_out_or_not_on_chats_tab")
         } else { state = captureError(win) }
-        return ["state": state, "accessibility": AXIsProcessTrusted()]
+        return ["state": state, "accessibility": AXIsProcessTrusted(), "keyboard_send": AXIsProcessTrusted()]
     }
     let limit = max(1, min(100, payload["limit"] as? Int ?? 30))
     if action == "read" {
@@ -801,22 +803,18 @@ func portableCommand(_ payload: Reply) throws -> Reply {
             _ = try checkedFrame(win, chat: chat)
             let point = screenPoint(win, nx: 0.70, nyTop: 0.44)
             try requireFront(app, win, at: point)
-            guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
-                                     mouseButton: .left) else { throw UIProblem("event_unavailable") }
-            move.post(tap: .cghidEventTap); wait(60)
-            try requireFront(app, win, at: point)
             guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                   wheel1: Int32(win.bounds.height * 0.46), wheel2: 0, wheel3: 0)
             else { throw UIProblem("event_unavailable") }
             e.location = point
-            e.post(tap: .cghidEventTap)
+            e.postToPid(app.processIdentifier)
             wait(450)
         })
         result["chat"] = chat
         return result
     }
     if action == "send", let text = payload["text"] as? String, !text.isEmpty && text.count <= 4000 {
-        return try portableSend(app, win, chat, text, dry: payload["dry_run"] as? Bool ?? true)
+        return try guardedSend(app, win, chat, text, dry: !explicitlyLive(payload), confirm: true)
     }
     throw UIProblem("invalid_portable_request")
 }
@@ -832,11 +830,28 @@ func cmdPortable() {
     } catch { out(["error": "invalid_portable_request"]) }
 }
 
+// Receive only the confirmed request on stdin. The original CLI entry also uses
+// the guarded path so existing, already-running MCP processes cannot click globally.
+func cmdSendRequest(_ request: Reply) {
+    do {
+        guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
+        guard let win = wechatWindows().first else { throw UIProblem("no_window") }
+        guard let chat = request["chat"] as? String, let text = request["text"] as? String
+        else { throw UIProblem("invalid_send_request") }
+        out(try guardedSend(app, win, chat, text, dry: !explicitlyLive(request), confirm: false))
+    } catch let e as UIProblem {
+        out(["result":"failed", "error":e.code, "detail":e.code, "sent":false, "submitted":false])
+    } catch {
+        out(["result":"failed", "error":"send_aborted", "sent":false, "submitted":false])
+    }
+}
+
 // MARK: - arg parsing
 
 let args = CommandLine.arguments
 guard args.count >= 2 else { log("usage"); exit(1) }
 let cmd = args[1]
+if cmd == "send" || cmd == "send-request" || cmd == "portable" { _ = NSApplication.shared }
 func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]
@@ -848,7 +863,7 @@ func opt(_ name: String) -> String? {
 func cmdCalibrate() {
     guard wechatApp() != nil else { out(["error": "wechat_not_running"]); return }
     guard let win = wechatWindows().first else { out(["error": "no_window"]); return }
-    guard let cg = screenshot(win) else { out(["error": "screenshot_failed"]); return }
+    guard let cg = screenshot(win) else { out(["error": captureError(win)]); return }
     let lines = ocr(cg).filter { $0.x >= 0.005 && $0.x <= 0.995 && $0.y >= 0.005 && $0.y <= 0.995 }
     let appVer = wechatApp()?.bundleURL.map { url in
         Bundle(url: url)?.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
@@ -895,7 +910,12 @@ case "send":
     guard let chat = opt("--chat"), let text = opt("--text") else {
         out(["result": "failed", "detail": "missing --chat or --text"]); break
     }
-    cmdSend(chat: chat, text: text, requestId: opt("--request-id"))
+    cmdSendRequest(["chat":chat, "text":text, "dry_run":args.contains("--dry-run")])
+case "send-request":
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    guard data.count <= 65536, let request = try? JSONSerialization.jsonObject(with:data) as? Reply
+    else { out(["error":"invalid_send_request", "submitted":false]); break }
+    cmdSendRequest(request)
 default:
     out(["error": "unknown command \(cmd)"])
 }
