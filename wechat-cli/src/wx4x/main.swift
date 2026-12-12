@@ -1,6 +1,7 @@
 // wechat-cli4x — WeChat 4.x (中文 UI) driver via screenshot + OCR + CGEvent.
 // Adapted from OliviaY1/wechat-cli for WeChat 4.2.x with limited accessibility support.
 // Usage:
+//   wechat-cli4x mcp (standalone Mac stdio)
 //   wechat-cli4x status
 //   wechat-cli4x chats
 //   wechat-cli4x read [--chat <name>] [--limit N]
@@ -291,8 +292,10 @@ func cmdChats() {
 func cmdRead(chat: String?, limit: Int) {
     guard wechatApp() != nil else { out(["error": "wechat_not_running"]); return }
     guard let win = wechatWindows().first else { out(["error": "no_window"]); return }
+    let focus = HistoryFocus()
+    defer { focus.restore() }
     if let c = chat, let app = wechatApp() {
-        do { try ensureChat(app, win, c, maySelect: true) }
+        do { try ensureChat(app, win, c, focus:focus) }
         catch let err as UIProblem { out(["error": err.code]); return }
         catch { out(["error": "open_exact_chat"]); return }
     }
@@ -407,14 +410,44 @@ func targetClick(_ app: NSRunningApplication, _ win: Win, _ point: CGPoint) thro
     up.postToPid(app.processIdentifier)
 }
 
+// Passive reads must not activate any application. If a chat selection or
+// a page scroll requires focus, take it at most once and return it on exit.
+final class HistoryFocus {
+    private var previous: NSRunningApplication?
+    private var current: NSRunningApplication?
+    private var stamp: [UInt32]?
+
+    func activate(_ app: NSRunningApplication) throws {
+        if stamp == nil {
+            stamp = try idleInput()
+            previous = NSWorkspace.shared.frontmostApplication
+            current = app
+            try bringFront(app)
+        }
+        try verify()
+    }
+
+    func verify() throws {
+        if let stamp = stamp {
+            guard hardwareInput() == stamp, current?.isActive == true else { throw UIProblem("user_input_detected") }
+        }
+    }
+
+    func restore() {
+        if let current = current, let stamp = stamp, hardwareInput() == stamp {
+            restoreFront(previous,from:current)
+        }
+    }
+}
+
 // Use a unique, visible conversation row only. Never press Return in global search.
-func ensureChat(_ app: NSRunningApplication, _ win: Win, _ chat: String, maySelect: Bool) throws {
+func ensureChat(_ app: NSRunningApplication, _ win: Win, _ chat: String, focus: HistoryFocus) throws {
     do { _ = try checkedFrame(win, chat: chat); return }
     catch let problem as UIProblem {
-        if problem.code != "open_exact_chat" || !maySelect { throw problem }
+        if problem.code != "open_exact_chat" { throw problem }
     }
     guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
-    try bringFront(app)
+    try focus.activate(app)
     guard let fresh = wechatWindows().first, fresh.id == win.id, fresh.bounds == win.bounds,
           let cg = screenshot(win) else { throw UIProblem("window_changed") }
     let lines = ocr(cg)
@@ -424,6 +457,7 @@ func ensureChat(_ app: NSRunningApplication, _ win: Win, _ chat: String, maySele
     let matching = lines.filter { L.listZoneX.contains($0.x) && $0.x < L.timeMinX &&
         L.listZoneY.contains($0.y) && strictText($0.text) == target }
     guard matching.count == 1, let row = matching.first else { throw UIProblem("open_exact_chat") }
+    try focus.verify()
     try targetClick(app, win, screenPoint(win, nx: row.x + row.w / 2, nyTop: 1 - row.centerNY))
     wait(450)
     _ = try checkedFrame(win, chat: chat)
@@ -462,27 +496,47 @@ func scanHistory(_ pages: Int, _ limit: Int, _ query: String,
             "coverage": "scanned_viewports_only", "messages": Array(messages.suffix(limit))]
 }
 
-func approveSend(_ chat: String, _ text: String) -> Bool {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.activate(ignoringOtherApps: true)
+// A standalone Mac has no authoritative live session index. When the main
+// window is protected, let its owner verify the first row before detaching.
+// Closing or timing out never approves an action. A text request always shows
+// both the exact title and the complete message in a local confirmation.
+func approvePortable(_ chat: String, text: String?, checkRow: Bool,
+                     returnTo: NSRunningApplication? = nil) -> Bool {
+    let host = NSApplication.shared
+    let previous = returnTo ?? NSWorkspace.shared.frontmostApplication
+    host.setActivationPolicy(.accessory)
+    host.activate(ignoringOtherApps: true)
     let alert = NSAlert()
-    alert.messageText = "发送一条微信消息？"
-    alert.informativeText = "请核对当前会话为「" + chat + "」，输入框没有附件或旧草稿。正文如下。"
-    let scroller = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: 130))
-    let view = NSTextView(frame: scroller.bounds)
-    view.isEditable = false
-    view.string = text
-    view.autoresizingMask = [.width]
-    scroller.hasVerticalScroller = true
-    scroller.documentView = view
-    alert.accessoryView = scroller
+    alert.messageText = text == nil ? "打开「" + chat + "」的独立窗口？" : "给「" + chat + "」发一条微信消息？"
+    let question = checkRow ? "请看微信左侧会话列表，确认第一行的头像和完整标题是目标。若有同名、位置变化或看不清，请取消。\n" : ""
+    alert.informativeText = question + (text == nil ? "本次只打开窗口，不输入消息。" : "请核对收件人、全文和输入框。若有同名联系人、旧草稿或附件，请取消。")
+    if let text = text {
+        let scroller = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: 130))
+        let view = NSTextView(frame: scroller.bounds)
+        view.isEditable = false
+        view.isRichText = false
+        view.string = text
+        view.autoresizingMask = [.width]
+        scroller.hasVerticalScroller = true
+        scroller.documentView = view
+        alert.accessoryView = scroller
+    }
     alert.addButton(withTitle: "取消")
-    alert.addButton(withTitle: "发送").keyEquivalent = ""
+    alert.addButton(withTitle: text == nil ? "确认并打开" : "确认并发送").keyEquivalent = ""
     let timer = Timer(timeInterval: 35, repeats: false) { _ in NSApp.abortModal() }
     RunLoop.main.add(timer, forMode: .common)
-    defer { timer.invalidate(); alert.window.orderOut(nil) }
+    defer {
+        timer.invalidate()
+        alert.window.orderOut(nil)
+        if NSRunningApplication.current.isActive {
+            restoreFront(previous,from:NSRunningApplication.current)
+        }
+    }
     return alert.runModal() == .alertSecondButtonReturn
+}
+
+func approveSend(_ chat: String, _ text: String) -> Bool {
+    approvePortable(chat, text: text, checkRow: false)
 }
 
 // MARK: - Independent chat windows. The AX + WindowServer identity remains
@@ -512,12 +566,7 @@ func exactWindowTitle(_ value: String, _ target: String) -> Bool {
 
 // MARK: - Open an independent chat, without moving or owning the system pointer.
 // This path only knows a contact title. It never receives the message body.
-struct ChatSurface: Equatable {
-    let id: CGWindowID
-    let frame: CGRect
-    let layer: Int
-    let title: String
-
+extension ChatSurface {
     static func windows(_ app: NSRunningApplication) throws -> [ChatSurface] {
         guard !app.isTerminated,
               let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
@@ -555,6 +604,14 @@ struct ChatSurface: Equatable {
               (layer == 0 || (front == app && app.isActive)),
               hardwareInput() == input, try Self.windows(app).contains(self)
         else { throw UIProblem("window_changed") }
+        if layer == 3 {
+            let present = try Self.windows(app)
+            let hit = CGPoint(x:frame.minX + point.x, y:frame.minY + point.y)
+            guard point == Self.resultPoint,
+                  Self.searchPanel(in:present.filter { $0.layer == 3 },original:self) == self,
+                  !present.contains(where: { $0.id != id && $0.layer >= 3 && $0.frame.insetBy(dx:-10,dy:-10).contains(hit) })
+            else { throw UIProblem("search_layout_unknown") }
+        }
         events[0].postToPid(app.processIdentifier)
         wait(23)
         events[1].postToPid(app.processIdentifier)
@@ -643,9 +700,11 @@ struct ChatOpener {
     let main: AXUIElement
     let surface: ChatSurface
     let search: AXUIElement
-    let order: OrderCheck
+    let title: String
+    private let order: OrderCheck?
 
-    init(_ app: NSRunningApplication, _ title: String, token: String?) throws {
+    init(_ app: NSRunningApplication, _ title: String, token: String?, portable: Bool = false) throws {
+        if portable && !CGPreflightScreenCaptureAccess() { throw UIProblem("screen_permission_missing") }
         guard exactWindowTitle(title, title), !["设置","搜索","聊天记录","通讯录","朋友圈","收藏","文件","视频通话"].contains(title),
               !app.isHidden, let url = app.bundleURL,
               let version = Bundle(url: url)?.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
@@ -681,8 +740,9 @@ struct ChatOpener {
         self.main = main
         self.search = search
         self.surface = surface
-        self.order = try OrderCheck(title)
-        if let expected = token, self.order.plan["token"] as? String != expected {
+        self.title = title
+        self.order = portable ? nil : try OrderCheck(title)
+        if let expected = token, self.order?.plan["token"] as? String != expected {
             throw UIProblem("auto_open_ambiguous")
         }
     }
@@ -732,19 +792,32 @@ struct ChatOpener {
         }
         let windows = try ChatSurface.windows(app)
         let panels = windows.filter { $0.layer == 3 }
-        guard dialogs.count == 1, let dialog = dialogs.first, axText(dialog,"AXSubrole") == "AXDialog",
-              axText(dialog,"AXTitle").isEmpty, !windows.contains(where: { $0.layer == 21 }),
-              panels.count == 1, let panel = panels.first, panel.title.isEmpty,
+        guard panels.count == dialogs.count, !windows.contains(where: { $0.layer == 21 }),
+              dialogs.allSatisfy({ axText($0,"AXSubrole") == "AXDialog" && axText($0,"AXTitle").isEmpty }),
+              let panel = ChatSurface.searchPanel(in:panels, original:original),
               abs(panel.frame.minX - surface.frame.minX - 48) <= 6,
               abs(panel.frame.minY - surface.frame.minY - 35) <= 6,
               (245...530).contains(panel.frame.width), panel.frame.height > 100,
               panel.frame.maxX < surface.frame.maxX - 250
         else { throw UIProblem("search_layout_unknown") }
-        if let old = original {
-            guard old.id == panel.id, old.frame.origin == panel.frame.origin,
-                  old.frame.width == panel.frame.width else { throw UIProblem("window_changed") }
-        }
         return panel
+    }
+
+    // A matched group can add a persistent, adjacent preview. Only the
+    // previously pinned search panel may receive input. Never assume that
+    // the frontmost layer-3 window is the search panel.
+    func readyPanel(_ input: [UInt32], _ original: ChatSurface) throws -> ChatSurface {
+        let until = ProcessInfo.processInfo.systemUptime + 0.42
+        repeat {
+            do { return try panel(input, original) }
+            catch let e as UIProblem where e.code == "search_layout_unknown" {
+                try checkMain(input)
+                // AX and WindowServer publish show/hide notifications separately.
+                // Do nothing while their views disagree.
+                wait(34)
+            }
+        } while ProcessInfo.processInfo.systemUptime < until
+        throw UIProblem("search_layout_unknown")
     }
 
     // The title goes to the verified Find panel as Unicode. The pasteboard is only
@@ -754,8 +827,8 @@ struct ChatOpener {
         let clip = Clip()
         let saved = board.changeCount
         try clip.save()
-        let units = Array(order.title.utf16)
-        guard !units.isEmpty, units.count <= 256, !order.title.contains("\n") else {
+        let units = Array(title.utf16)
+        guard !units.isEmpty, units.count <= 256, !title.contains("\n") else {
             throw UIProblem("auto_open_ambiguous")
         }
         let events: [CGEvent] = try [true,false].map { down in
@@ -766,7 +839,7 @@ struct ChatOpener {
             return event
         }
         func ensureQuery() throws {
-            _ = try panel(input,initial)
+            _ = try readyPanel(input,initial)
             guard board.changeCount == saved else { throw UIProblem("clipboard_changed") }
         }
         try ensureQuery()
@@ -782,10 +855,10 @@ struct ChatOpener {
             if board.changeCount != saved && board.string(forType:.string) != nil { break }
         }
         let copy = board.changeCount
-        guard copy != saved, board.string(forType:.string) == order.title, board.changeCount == copy
+        guard copy != saved, board.string(forType:.string) == title, board.changeCount == copy
         else { throw UIProblem("query_not_verified") }
         defer { if board.changeCount == copy { clip.restore() } }
-        _ = try panel(input,initial)
+        _ = try readyPanel(input,initial)
         try processKey(app,124)
     }
 
@@ -806,35 +879,121 @@ struct ChatOpener {
             if (try? panel(input,initial)) != nil { try? processKey(app,53) }
         }
         wait(25)
+        let began = ProcessInfo.processInfo.systemUptime
         try query(input,initial:initial)
         // Wait for the result panel, not the initial recent-search menu. A changing
         // panel can never authorize the next step. Do not use Return in Find.
-        var results = try panel(input,initial)
+        var results = try readyPanel(input,initial)
         var stable = 0
         for _ in 0..<22 {
             wait(45)
-            let current = try panel(input,initial)
+            let current = try readyPanel(input,initial)
             stable = current == results ? stable + 1 : 0
             results = current
-            if stable >= 4 && results.frame.height != initial.frame.height { break }
+            if stable >= 4 && results.frame.height != initial.frame.height {
+                let extra = try ChatSurface.windows(app).filter { $0.layer == 3 }.count > 1
+                if !extra || ProcessInfo.processInfo.systemUptime - began > 0.65 { break }
+            }
         }
         guard stable >= 4, results.frame.height != initial.frame.height,
-              try panel(input,initial) == results else { throw UIProblem("query_not_verified") }
-        let selected = Int(Date().timeIntervalSince1970 * 1000)
-        // This chooses only a candidate, never a recipient for submission.
-        try results.select(app,count:1,point:CGPoint(x:106,y:61),input:input,front:app)
-        for _ in 0..<15 {
-            wait(25)
+              try readyPanel(input,initial) == results else { throw UIProblem("query_not_verified") }
+        var selected = Int(Date().timeIntervalSince1970 * 1000)
+        // The group preview can consume the first press and dismiss only
+        // itself. A second press is possible only after witnessing exactly
+        // that transition, on the very same, now solitary, result panel.
+        let layers = try ChatSurface.windows(app).filter { $0.layer == 3 }
+        guard ChatSurface.searchPanel(in:layers,original:results) == results else {
+            throw UIProblem("window_changed")
+        }
+        var previewWasVisible = layers.count == 2
+        try results.select(app,count:1,point:ChatSurface.resultPoint,input:input,front:app)
+        for _ in 0..<18 {
+            wait(30)
             try checkMain(input)
-            if !(try ChatSurface.windows(app)).contains(where: { $0.layer == 3 || $0.layer == 21 }) {
+            let current = try ChatSurface.windows(app)
+            if !current.contains(where: { $0.layer == 3 || $0.layer == 21 }) {
                 return (results,selected)
+            }
+            if previewWasVisible, current.filter({ $0.layer == 3 }) == [results] {
+                previewWasVisible = false
+                wait(115)
+                try checkMain(input)
+                let stable = try ChatSurface.windows(app)
+                if !stable.contains(where: { $0.layer == 3 || $0.layer == 21 }) {
+                    return (results,selected)
+                }
+                guard stable.filter({ $0.layer == 3 }) == [results],
+                      try panel(input,initial) == results else { throw UIProblem("window_changed") }
+                selected = Int(Date().timeIntervalSince1970 * 1000)
+                try results.select(app,count:1,point:ChatSurface.resultPoint,input:input,front:app)
             }
         }
         throw UIProblem("selection_not_verified")
     }
 
+    // No snapshot, account data or message body goes through this code path.
+    // OCR is evidence only when the header AND the first row match, with no
+    // second matching visible row. A non-shareable window is never captured.
+    private func firstRowVerified(_ result: ChatSurface) throws -> Bool {
+        guard let win = wechatWindows().first(where: { $0.id == surface.id && $0.bounds == surface.frame })
+        else { throw UIProblem("window_changed") }
+        guard !win.sharingDisabled, let image = screenshot(win) else { return false }
+        let lines = ocr(image)
+        let x0 = result.frame.minX - surface.frame.minX
+        let y0 = result.frame.minY - surface.frame.minY
+        let labels = lines.filter {
+            let x = $0.x * win.bounds.width
+            let y = (1 - $0.centerNY) * win.bounds.height
+            return x > x0 + 30 && x < x0 + result.frame.width - 40 && y > y0 + 10 &&
+                strictText($0.text) == title
+        }
+        guard labels.count <= 1 else { throw UIProblem("ambiguous_window") }
+        guard hasSearchBox(lines), strictText(headerText(lines)) == title,
+              let label = labels.first else { return false }
+        let offset = (1 - label.centerNY) * win.bounds.height - y0
+        guard (15...45).contains(offset) else { throw UIProblem("selection_not_verified") }
+        return true
+    }
+
+    // Only the portable profile can use an owner-confirmed selection. Never
+    // fall back to it if the original profile's live order check failed.
+    func openPortable(_ input: inout [UInt32], previous: NSRunningApplication,
+                      approval: (Bool) -> Bool?) throws -> ChatWindow {
+        guard order == nil, !previous.isTerminated else { throw UIProblem("window_changed") }
+        let oldIDs = Set(try ChatSurface.windows(app).map(\.id))
+        try activateMain(input)
+        let (panel,_) = try find(input)
+        try checkMain(input)
+        let proven = try firstRowVerified(panel)
+        try checkMain(input)
+        // A prompt is the only time physical input is expected. In the
+        // automatic open-only case retain the original input counters.
+        if let approved = approval(!proven) {
+            let atDecision = hardwareInput()
+            let own = NSRunningApplication.current
+            guard let front = NSWorkspace.shared.frontmostApplication,
+                  front == own || front == app || front == previous else { throw UIProblem("user_input_detected") }
+            if own.isActive { restoreFront(previous,from:own) }
+            input = atDecision
+            guard approved else { throw UIProblem("cancelled") }
+            guard try idleInput() == atDecision else { throw UIProblem("user_input_detected") }
+        } else {
+            guard proven else { throw UIProblem("selection_not_verified") }
+            try checkMain(input)
+        }
+        if app.isActive { restoreFront(previous,from:app) }
+        let until = Date(timeIntervalSinceNow: 1.0)
+        while NSWorkspace.shared.frontmostApplication != previous && Date() < until {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        try checkMain(input,front:previous)
+        if proven, try !firstRowVerified(panel) { throw UIProblem("selection_not_verified") }
+        return try detach(input,previous:previous,oldIDs:oldIDs,panel:panel)
+    }
+
     func open(_ input: [UInt32], previous: NSRunningApplication?) throws -> ChatWindow {
-        guard let previous = previous, !previous.isTerminated else { throw UIProblem("window_changed") }
+        guard let order = order, let previous = previous, !previous.isTerminated
+        else { throw UIProblem("window_changed") }
         let oldIDs = Set(try ChatSurface.windows(app).map(\.id))
         try activateMain(input)
         let (panel,selected) = try find(input)
@@ -842,6 +1001,11 @@ struct ChatOpener {
         // Give back the desktop while the original bridge checks its live local session index.
         restoreFront(previous,from:app)
         try order.verify(selected)
+        return try detach(input, previous:previous, oldIDs:oldIDs, panel:panel)
+    }
+
+    private func detach(_ input: [UInt32], previous: NSRunningApplication, oldIDs: Set<CGWindowID>,
+                        panel: ChatSurface) throws -> ChatWindow {
         guard hardwareInput() == input,
               let current = NSWorkspace.shared.frontmostApplication,
               current == previous else { throw UIProblem("user_input_detected") }
@@ -852,7 +1016,7 @@ struct ChatOpener {
         // background. It never needs a global mouse event or an app activation.
         try checkMain(input,front:previous)
         guard !fresh.contains(where: { $0.layer == 3 || $0.layer == 21 }),
-              try ChatWindow.locate(app,title:order.title) == nil else { throw UIProblem("window_changed") }
+              try ChatWindow.locate(app,title:title) == nil else { throw UIProblem("window_changed") }
         let point = CGPoint(x: panel.frame.minX - surface.frame.minX + 147,
                             y: panel.frame.minY - surface.frame.minY + 46)
         try surface.select(app,count:1,point:point,input:input,front:previous)
@@ -868,7 +1032,7 @@ struct ChatOpener {
             guard hardwareInput() == input, NSWorkspace.shared.frontmostApplication == previous
             else { throw UIProblem("user_input_detected") }
             let ids = Set(try ChatSurface.windows(app).filter { $0.layer == 0 }.map(\.id)).subtracting(oldIDs)
-            if ids.count == 1, let chat = try? ChatWindow.locate(app,title:order.title),
+            if ids.count == 1, let chat = try? ChatWindow.locate(app,title:title),
                ids.contains(chat.id), !CFEqual(chat.window,main) {
                 try chat.verifyIdentity(input,front:previous)
                 return chat
@@ -1224,6 +1388,39 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
             "retry":false, "route":"window_keyboard", "draft_verified":true]
 }
 
+// A portable client may use only the window UI and local confirmation.
+// The separate open-only command passes no text, even during confirmation.
+func portableOpen(_ app: NSRunningApplication, title: String, text: String? = nil, dry: Bool = false) throws -> Reply {
+    guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
+    if text == nil, try ChatWindow.locate(app,title:title) != nil {
+        return ["state":"window_ready", "opened":false, "target_verified":true, "sent":false]
+    }
+    let opener = try ChatOpener(app,title,token:nil,portable:true)
+    if dry {
+        return ["state":"auto_open_available", "auto_open":true, "dry_run":true, "sent":false,
+                "target_verified":false, "draft_checked":false, "local_confirmation":true, "route":"window_keyboard"]
+    }
+    var input = try idleInput()
+    guard let previous = NSWorkspace.shared.frontmostApplication else { throw UIProblem("window_changed") }
+    defer { if hardwareInput() == input { restoreFront(previous,from:app) } }
+    let target: ChatWindow
+    do {
+        target = try opener.openPortable(&input,previous:previous) { needsRowCheck in
+            if !needsRowCheck && text == nil { return nil }
+            return approvePortable(title,text:text,checkRow:needsRowCheck,returnTo:previous)
+        }
+    } catch let problem as UIProblem where problem.code == "cancelled" {
+        return ["state":"cancelled", "sent":false, "target_verified":false, "retry":false]
+    }
+    guard let text = text else {
+        return ["state":"window_ready", "opened":true, "target_verified":true, "sent":false]
+    }
+    try target.verifyIdentity(input,front:previous)
+    var reply = try keyboardSend(target,text:text,input:input,cleanup:nil)
+    reply["opened"] = true
+    return reply
+}
+
 // Only the checked opening step may send a window-local selection event.
 // The editor still receives only the verified per-process keystrokes below.
 func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
@@ -1233,8 +1430,12 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
     var previous = NSWorkspace.shared.frontmostApplication
     var focusStamp: [UInt32]?
     func prepareFocus() throws -> [UInt32] {
+        let atDecision = hardwareInput()
         let input = try idleInput()
-        if !confirm { previous = NSWorkspace.shared.frontmostApplication }
+        if confirm {
+            guard input == atDecision, NSWorkspace.shared.frontmostApplication == previous
+            else { throw UIProblem("user_input_detected") }
+        } else { previous = NSWorkspace.shared.frontmostApplication }
         focusStamp = input
         return input
     }
@@ -1249,7 +1450,12 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
         if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
         return try keyboardSend(target, text: text, input: prepareFocus(), cleanup: cleanup)
     }
-    // A snapshot-only portable client cannot authorize a live session selection.
+    // A portable installation uses the UI only, never the live account index.
+    // Retain the checked main-window fallback for unsupported WeChat versions.
+    if confirm {
+        do { return try portableOpen(app,title:chat,text:text,dry:dry) }
+        catch let e as UIProblem where e.code == "open_detached_chat" { }
+    }
     // Preflight probes capabilities without activating WeChat or changing the clipboard.
     if !confirm {
         do {
@@ -1349,26 +1555,52 @@ func portableCommand(_ payload: Reply) throws -> Reply {
             state = lines.isEmpty ? (win.sharingDisabled ? captureError(win) : "no_visible_text") :
                 (hasSearchBox(lines) ? "ready" : "logged_out_or_not_on_chats_tab")
         } else { state = captureError(win) }
-        return ["state": state, "accessibility": AXIsProcessTrusted(), "keyboard_send": AXIsProcessTrusted()]
+        let version = app.bundleURL.flatMap { Bundle(url:$0)?.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String } ?? ""
+        return ["state": state, "accessibility": AXIsProcessTrusted(), "keyboard_send": AXIsProcessTrusted(),
+                "screen_permission": CGPreflightScreenCaptureAccess(), "wechat_version":version,
+                "auto_open_supported": version.hasPrefix("4.2.") && AXIsProcessTrusted() && CGPreflightScreenCaptureAccess(),
+                "local_confirmation":true]
     }
     let limit = max(1, min(100, payload["limit"] as? Int ?? 30))
+    if action == "chats" {
+        guard let cg = screenshot(win) else { throw UIProblem(captureError(win)) }
+        let lines = ocr(cg)
+        guard hasSearchBox(lines) else { throw UIProblem("logged_out_or_not_on_chats_tab") }
+        let titles = listRows(lines).compactMap { $0["name"] }
+        return ["source":"ui","visible_only":true,"chats":Array(titles.prefix(limit))]
+    }
     if action == "read" {
         guard let cg = screenshot(win) else { throw UIProblem(captureError(win)) }
         let lines = ocr(cg), title = headerText(lines)
         guard hasSearchBox(lines), !title.isEmpty else { throw UIProblem("no_open_chat") }
         return ["source": "ui", "chat": title, "messages": Array(visibleMessages(lines).suffix(limit))]
     }
-    let chat = payload["chat"] as? String ?? ""
+    let raw = payload["chat"] as? String ?? ""
+    let chat = raw == "filehelper" ? "文件传输助手" : raw
     guard !chat.isEmpty else { throw UIProblem("ui_requires_chat") }
+    if action == "open" || action == "send" {
+        guard strictText(chat) == chat, chat.utf16.count <= 256, exactWindowTitle(chat,chat),
+              !chat.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+              }) else { throw UIProblem("invalid_chat_title") }
+    }
+    if action == "open" {
+        guard Set(payload.keys) == Set(["action","chat"]) else { throw UIProblem("invalid_open_request") }
+        return try portableOpen(app,title:chat)
+    }
     if action == "history" {
         let pages = min(12, max(1, payload["pages"] as? Int ?? 4))
         let query = payload["query"] as? String ?? ""
-        try ensureChat(app, win, chat, maySelect: true)
+        let focus = HistoryFocus()
+        defer { focus.restore() }
+        try ensureChat(app, win, chat, focus:focus)
         // First page is passive. Additional pages scroll the verified WeChat window only.
-        var begun = false
-        var result = try scanHistory(pages, limit, query, frame: { try checkedFrame(win, chat: chat) }, earlier: {
+        var result = try scanHistory(pages, limit, query, frame: {
+            try focus.verify()
+            return try checkedFrame(win, chat: chat)
+        }, earlier: {
             guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
-            if !begun { try bringFront(app); begun = true }
+            try focus.activate(app)
             _ = try checkedFrame(win, chat: chat)
             let point = screenPoint(win, nx: 0.70, nyTop: 0.44)
             try requireFront(app, win, at: point)
@@ -1376,6 +1608,7 @@ func portableCommand(_ payload: Reply) throws -> Reply {
                                   wheel1: Int32(win.bounds.height * 0.46), wheel2: 0, wheel3: 0)
             else { throw UIProblem("event_unavailable") }
             e.location = point
+            try focus.verify()
             e.postToPid(app.processIdentifier)
             wait(450)
         })
@@ -1503,6 +1736,14 @@ func cmdCalibrate() {
 }
 
 switch cmd {
+case "mcp":
+    guard args.count == 2 else { exit(2) }
+    MacMCP.serve()
+case "mac-check", "mac-config-check":
+    exit(MacMCP.check(Array(args.dropFirst())) ? 0 : 1)
+case "mac-config":
+    guard args.count == 3 else { exit(2) }
+    MacMCP.configs(args[2])
 case "portable":
     cmdPortable()
 case "status":

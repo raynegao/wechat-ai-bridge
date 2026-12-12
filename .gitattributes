@@ -1,0 +1,16 @@
+# The GitHub source archive is for the window-only profiles. Keep historical
+# sync, research tools, and their setup notes in full Git checkouts only.
+/first-extract.sh export-ignore
+/resume-extract.sh export-ignore
+/launchd-*.plist.template export-ignore
+/make-dist.sh export-ignore
+/sync.sh export-ignore
+/sync-wecom.sh export-ignore
+/wechat-sync-loop.sh export-ignore
+/tests/test_window_refresh.py export-ignore
+/tools/decrypt_*.py export-ignore
+/tools/wcdb_key_tool_macos.py export-ignore
+/tools/wechat_eye export-ignore
+/tools/wecom_* export-ignore
+/完整攻略.md export-ignore
+/移植适配.md export-ignore

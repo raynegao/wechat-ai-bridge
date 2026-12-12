@@ -1,25 +1,20 @@
 #!/bin/bash
-# ============================================================
-# 微信 AI 桥接 — 一键安装/适配脚本（分发包版）
-# 在任意 macOS 上：装 CLI、装同步、注册到已装的 AI 客户端、查权限、冒烟、（可选）提取密钥。
-#
-# 用法：
-#   bash install.sh --full              # 新 Mac 历史查询与发送；可加 --history-dir "已有快照目录"
-#   bash install.sh --screen-only       # Codex 窗口只读，无需数据库、sudo 或后台任务
-#   bash install.sh                     # 同 --full，已有客户端和系统任务不变
-#   bash install.sh --prebuilt-cli      # 用自带通用二进制，不编译
-#   bash install.sh --no-sudo           # 不装 /Library/LaunchDaemons 30s 守护
-#   bash install.sh --with-key-extract  # 装完直接做一次性密钥提取（sudo+微信重登）
-#   bash install.sh --dry-run           # 只检查和演示，不改系统
-#   bash install.sh --smoke             # 只冒烟，不装任何东西
-#
-# 前置：本机已登录微信 4.x；Xcode 命令行工具（swiftc）或使用 --prebuilt-cli。
-# ============================================================
+# 微信 MCP for Mac
+# 用法
+#   bash install.sh                     # 默认原生窗口版，和双击安装相同
+#   bash install.sh --mac --dry-run     # 校验下载内容与工具握手
+#   bash install.sh --mac --check       # 验证已安装的程序和 Codex 注册
+#   bash install.sh --mac --manual      # 安装并打印手动配置
+#   bash install.sh --mac --build       # 使用本机 Swift 编译
+#   bash install.sh --full              # Python 窗口版，可加 --history-dir "本人已有的静态快照目录"
+#   bash install.sh --screen-only       # Python 只读版
+# 默认无需管理员权限、Git 或编译器。详情请查看 README.md。
 set -uo pipefail
 
-# A fresh clone with no options should take the portable full path.
-if [ "$#" = 0 ] || { [ "$#" = 1 ] && { [ "$1" = --dry-run ] || [ "$1" = --smoke ]; }; }; then
-  set -- --full "$@"
+# Default and double-click installations take the self-contained Mac path.
+if [ "$#" = 0 ] || [ "${1:-}" = --mac ] || { [ "$#" = 1 ] && { [ "$1" = --dry-run ] || [ "$1" = --smoke ]; }; }; then
+  if [ "${1:-}" = --mac ]; then shift; fi
+  exec /bin/bash "$(cd "$(dirname "$0")" && pwd -P)/tools/install_mac.sh" "$@"
 fi
 
 NO_SUDO=0; SMOKE_ONLY=0; PREBUILT=0; DRY=0; WITH_KEY=0; SCREEN_ONLY=0; FULL=0
@@ -37,7 +32,7 @@ while [ "$#" -gt 0 ]; do
     --prebuilt-cli) PREBUILT=1 ;;
     --with-key-extract) WITH_KEY=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "未知选项 $a，请查看 bash install.sh --help" >&2; exit 2 ;;
   esac
 done
@@ -78,6 +73,13 @@ if [ "$SCREEN_ONLY" = 1 ] || [ "$FULL" = 1 ]; then
   exec "$PY3" -IB "$BRIDGE/tools/install_screen.py" "$DRY" "$SMOKE_ONLY"
 fi
 
+# A source ZIP does not contain legacy sync components. Fail before
+# attempting any legacy setup, even when given a flag from an old guide.
+if [ ! -f "$BRIDGE/launchd-agent.plist.template" ] || [ ! -f "$BRIDGE/sync.sh" ]; then
+  fail "下载的 ZIP 仅支持 --mac、--full 或 --screen-only。请用 bash install.sh --help 查看用法。"
+  exit 2
+fi
+
 # ---------- 1. 环境检查 ----------
 say "1/7 环境检查"
 SW_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
@@ -107,7 +109,7 @@ if [ "$SMOKE_ONLY" = 0 ]; then
     fi
   elif command -v swiftc >/dev/null 2>&1; then
     if [ -f "$CLI_SRC" ]; then
-      if dry "编译 $CLI_SRC → $CLI"; then :; elif swiftc -O "$CLI_SRC" -o "$CLI" 2>/tmp/wechat-cli-build.err; then
+      if dry "编译 $CLI_SRC → $CLI"; then :; elif swiftc -O "$(dirname "$CLI_SRC")"/*.swift -o "$CLI" 2>/tmp/wechat-cli-build.err; then
         ok "编译成功：$CLI"
       else
         fail "编译失败："; sed 's/^/    /' /tmp/wechat-cli-build.err | head -20; exit 1
@@ -275,7 +277,9 @@ PY
   fi
 }
 register_dsh() {
-  LIST="$HOME_DIR/AI共享进度/工具/mcp清单.json"
+  # Only an explicitly configured shared registry belongs to this user.
+  LIST="${WECHAT_MCP_REGISTRY:-}"
+  [ -n "$LIST" ] || return 0
   if [ -f "$LIST" ] && grep -q '"wechat"' "$LIST" 2>/dev/null; then
     ok "DSH 共享清单已有 wechat 条目，跳过"
   elif [ -f "$LIST" ]; then

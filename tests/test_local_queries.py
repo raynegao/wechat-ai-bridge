@@ -248,6 +248,18 @@ class LocalTests(unittest.TestCase):
         self._maybe_sync.assert_called_once_with(window_only=True)
         self._submit_once.assert_not_called()
 
+    def test_untitled_group_does_not_use_member_count_or_guess_a_title(self):
+        self.execute(self.ct, [("UPDATE contact SET remark='',nick_name='' WHERE username='g@chatroom'", ())])
+        for name, args in [("wechat_open_chat", {"to": "g@chatroom"}),
+                           ("wechat_send_message", {"to": "g@chatroom", "text": "test", "dry_run": False})]:
+            data = server.call_tool(name, args)
+            self.assertEqual(data["error"], "missing_group_title")
+            self.assertFalse(data["sent"])
+            self.assertFalse(data["retry"])
+            self.assertIn("唯一备注", data["hint"])
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
     def test_open_only_rejects_pending_send_collision_and_bad_evidence(self):
         with self.lock.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

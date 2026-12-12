@@ -48,7 +48,7 @@ from message_query import (
     time_filter,
 )
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
@@ -1216,7 +1216,10 @@ def _resolve_send_target(contacts, to):
         return {"error": f"{display(uname)}（{uname}）不属于可发送的联系人或群"}
     keyword = (row[1] or row[2] or "").strip()
     if not keyword:
-        return {"error": f"{uname} 没有备注和昵称，无法确认窗口标题"}
+        if Store.is_group(uname):
+            return {"error": "missing_group_title", "sent": False, "retry": False,
+                    "hint": "该群没有可核验的名称或备注。请在微信给目标群设置仅自己可见的唯一备注，待同步后重新预检。不会根据人数或聊天内容猜测群聊。"}
+        return {"error": "联系人没有备注和昵称，无法确认窗口标题"}
     # A search candidate cannot authorize delivery. The actual title must be unique.
     def title_key(label):
         # Swift compares canonically equivalent strings as equal.

@@ -18,3 +18,26 @@ jobs:
           persist-credentials: false
       - name: 检查三种模式、查询和模拟窗口
         run: python3 -B -m unittest discover -s tests -v
+
+  mac-install:
+    name: ZIP installation (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: 检查双架构签名、隔离安装和工具握手
+        run: |
+          uname -m
+          codesign --verify --strict --all-architectures bin/wechat-cli4x
+          python3 -B -m unittest discover -s tests -p test_mac_install.py -v
+      - name: 用当前架构从源码构建，并核对群聊预览窗口
+        run: |
+          bash install.sh --mac --build --dry-run
+          swiftc wechat-cli/src/wx4x/SearchPanel.swift tests/MacLayout.swift -o "$RUNNER_TEMP/verify-layout"
+          "$RUNNER_TEMP/verify-layout"

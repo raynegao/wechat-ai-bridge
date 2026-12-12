@@ -32,15 +32,20 @@ TOOLS = [
     tool("search_messages", "按关键词检索，指定会话时优先查微信界面。跨会话检索使用本人绑定的快照。",
          {**HISTORY, "query": STRING}, ["query"]),
     tool("list_chats", "列出已授权快照中的会话。未配置快照时无法枚举所有会话。", {"limit": LIMIT}),
-    tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。默认只预检独立窗口或已打开的会话。发送不操作鼠标，会短暂切换焦点。"
+    tool("wechat_open_chat", "用完整且唯一的会话标题打开或复用独立窗口。可能改变排序和未读状态。只开窗，不输入或发送消息。",
+         {"to": STRING}, ["to"], read=False),
+    tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。默认只预检。实发按需自动开窗，不移动鼠标，会短暂切换焦点。"
          "实际发送会在本机显示收件人和全文供机主确认。结果未知时不要自动重发。",
          {"to": STRING, "text": {"type": "string", "minLength": 1, "maxLength": 4000},
           "dry_run": {"type": "boolean", "default": True}}, ["to", "text"], read=False),
 ]
 SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 HINTS = {
+    "wechat_not_running": "请在 Mac 上启动微信并登录。",
+    "no_window": "请将微信主窗口放在当前桌面，取消最小化。",
+    "window_tool_unavailable": "请核对下载内容、程序的执行权限和 macOS 的安全提示。",
     "screen_permission_missing": "给启动 MCP 的应用开屏幕录制权限，退出并重开。",
-    "window_capture_blocked": "微信窗口不允许截图。可查询已绑定的快照，发送时可双击会话打开独立窗口再预检。",
+    "window_capture_blocked": "微信窗口不允许截图。可查询已绑定的快照。可预检自动开窗条件，无法读屏时在本机核对目标行。",
     "accessibility_missing": "给启动 MCP 的应用开辅助功能权限；不用授权完全磁盘访问。",
     "open_exact_chat": "请在微信手动打开目标并使用完整、唯一的会话标题。",
     "wechat_not_frontmost": "请将目标微信聊天窗口置于前台，操作期间不要切换窗口。",
@@ -141,6 +146,19 @@ class FullMode:
             if name == "wechat_status":
                 return {"mode": "full", "ui": self.native({"action": "status"}),
                         "snapshot": snapshot_status()}
+            if name == "wechat_open_chat":
+                with ui_lock():
+                    reply = self.native({"action": "open", "chat": args["to"]})
+                if reply.get("state") == "cancelled" and reply.get("sent") is False:
+                    return {"state": "cancelled", "sent": False, "retry": False}
+                if (reply.get("state") == "window_ready" and type(reply.get("opened")) is bool
+                        and reply.get("sent") is False and reply.get("target_verified") is True
+                        and not reply.get("error")):
+                    return {"state": "window_ready", "opened": reply["opened"], "target_verified": True, "sent": False}
+                code = reply.get("error")
+                if not isinstance(code, str) or code not in HINTS:
+                    code = "window_not_verified"
+                return {"error": code, "sent": False, "target_verified": False, "retry": False, "hint": HINTS[code]}
             if name == "wechat_send_message":
                 with ui_lock():
                     return self.native({"action": "send", "chat": args["to"], "text": args["text"],

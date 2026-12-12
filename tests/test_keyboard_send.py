@@ -104,7 +104,7 @@ class NativeInputTests(unittest.TestCase):
             self.assertNotIn(token, send)
 
     def test_auto_open_never_uses_global_mouse_input_or_return(self):
-        opener = self.source.split("struct ChatSurface:", 1)[1].split("struct ChatWindow {", 1)[0]
+        opener = self.source.split("extension ChatSurface {", 1)[1].split("struct ChatWindow {", 1)[0]
         self.assertIn("NSEvent.mouseEvent(", opener)
         self.assertIn("native.windowNumber == Int(id)", opener)
         self.assertIn("event.location == point", opener)
@@ -123,20 +123,21 @@ class NativeInputTests(unittest.TestCase):
     def test_auto_open_requires_query_order_and_a_distinct_exact_new_window(self):
         opener = self.source.split("struct ChatOpener {", 1)[1].split("struct ChatWindow {", 1)[0]
         search, opening = opener.split("func open(_ input:", 1)
-        for check in ("AXFocusedWindow", "AXDialog", "panel.id", "AXMenuItemCmdChar", "search_layout_unknown",
-                      "board.string(forType:.string) == order.title", "copy != saved", "clipboard_changed"):
+        for check in ("AXFocusedWindow", "AXDialog", "ChatSurface.searchPanel(in:panels, original:original)", "AXMenuItemCmdChar", "search_layout_unknown",
+                      "board.string(forType:.string) == title", "copy != saved", "clipboard_changed"):
             self.assertIn(check, search)
         self.assertLess(search.index("copy != saved"), search.index("try results.select("))
         self.assertLess(opening.index("try order.verify(selected)"), opening.index("try surface.select("))
         self.assertLess(opening.index("try chat.verifyIdentity(input,front:previous)"), opening.index("return chat"))
         for check in ("oldIDs", "ids.count == 1", "ids.contains(chat.id)", "!CFEqual(chat.window,main)",
-                      "ChatWindow.locate(app,title:order.title)", "hardwareInput() == input"):
+                      "ChatWindow.locate(app,title:title)", "hardwareInput() == input"):
             self.assertIn(check, opening)
         self.assertEqual(opening.count("try surface.select("), 2)
 
     def test_open_releases_focus_before_sync_and_does_not_reactivate_to_detach(self):
         opener = self.source.split("struct ChatOpener {", 1)[1].split("struct ChatWindow {", 1)[0]
-        after = opener.split("restoreFront(previous,from:app)", 1)[1]
+        live = opener.split("func open(_ input:", 1)[1]
+        after = live.split("restoreFront(previous,from:app)", 1)[1]
         self.assertIn("try order.verify(selected)", after)
         self.assertIn("try checkMain(input,front:previous)", after)
         self.assertNotIn(".activate(", after)
@@ -158,6 +159,41 @@ class NativeInputTests(unittest.TestCase):
         self.assertLess(attempt.index('return ["state":"auto_open_available"'), attempt.index("try prepareFocus()"))
         self.assertLess(attempt.index("try opener.open("), attempt.index("try keyboardSend("))
         self.assertEqual(attempt.count("try keyboardSend("), 1)
+
+    def test_portable_auto_open_is_separate_from_live_order_and_requires_local_approval(self):
+        portable = self.source.split("func portableOpen(", 1)[1].split("func guardedSend(", 1)[0]
+        self.assertLess(portable.index("if dry {"), portable.index("try opener.openPortable("))
+        self.assertLess(portable.index("approvePortable("), portable.index("try keyboardSend("))
+        self.assertLess(portable.index("guard let text = text"), portable.index("try keyboardSend("))
+        self.assertLess(portable.index("try target.verifyIdentity("), portable.index("try keyboardSend("))
+        self.assertIn("if !needsRowCheck && text == nil", portable)
+        self.assertIn("guard order == nil", self.source)
+        self.assertIn("guard let order = order", self.source)
+        self.assertIn('guard Set(payload.keys) == Set(["action","chat"])', self.source)
+        for word in ("--window-order", "server.py", "session.db", "target.key(36"):
+            self.assertNotIn(word, portable)
+
+    def test_automatic_open_and_history_respect_user_takeover(self):
+        auto = self.source.split("func openPortable(", 1)[1].split("func open(_ input:", 1)[0]
+        self.assertIn("if let approved = approval(!proven)", auto)
+        self.assertIn("guard try idleInput() == atDecision", auto)
+        self.assertNotIn("input = try idleInput()", auto)
+        self.assertIn("if !needsRowCheck && text == nil { return nil }", self.source)
+        history = self.source.split('if action == "history" {', 1)[1].split('if action == "send"', 1)[0]
+        self.assertIn("defer { focus.restore() }", history)
+        self.assertIn("try focus.verify()", history)
+        self.assertNotIn("try bringFront(", history)
+        self.assertIn("try focus.verify()", history.split("e.location = point", 1)[1].split("e.postToPid", 1)[0])
+
+    def test_group_preview_dismissal_cannot_repeat_an_editor_action(self):
+        query = self.source.split("func find(_ input:", 1)[1].split("private func firstRowVerified(", 1)[0]
+        self.assertEqual(query.count("try results.select("), 2)
+        between = query.split("try results.select(")[1]
+        for word in ("if previewWasVisible", "previewWasVisible = false", "try checkMain(input)",
+                     "== [results]", "try panel(input,initial) == results"):
+            self.assertIn(word, between)
+        self.assertNotIn("processKey(app,36", query)
+        self.assertNotIn("keyboardSend(", query)
 
     def test_window_draft_and_input_checks_precede_single_return(self):
         keyboard = self.source.split("func keyboardSend(", 1)[1].split("func guardedSend(", 1)[0]

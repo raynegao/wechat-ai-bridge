@@ -36,6 +36,7 @@ with (home/'calls').open('a') as f: print(json.dumps(p),file=f)
 if (home/'bad-cli').exists(): sys.exit(12)
 action=p['action']
 if action=='status': out={{'state':'ready','accessibility':True}}
+elif action=='open': out={{'state':'window_ready','opened':True,'target_verified':True,'sent':False}}
 elif action=='send': out={{'state':'preflight_ready' if p['dry_run'] else 'cancelled','sent':False}}
 elif (home/'blocked').exists(): out={{'error':'window_capture_blocked'}}
 else: out={{'source':'ui','pages_read':2,'stop_reason':'page_limit','messages':[{{'text':'old on second page'}}]}}
@@ -84,12 +85,22 @@ print(json.dumps(out))
         return data
 
     def test_standalone_without_sync_or_credentials(self):
-        self.assertEqual(len(self.rpc("tools/list")["tools"]), 6)
+        self.assertEqual(len(self.rpc("tools/list")["tools"]), 7)
         self.assertEqual(self.call("wechat_status")["snapshot"]["state"], "not_configured")
         self.assertEqual(self.call("chat_history", chat="甲")["pages_read"], 2)
         self.assertFalse((self.repo / "plain").exists())
         self.assertFalse((self.home / ".wcdb-key-tool").exists())
         self.assertFalse((self.home / "Library/LaunchAgents").exists())
+
+    def test_portable_open_takes_no_text_and_does_not_read_a_snapshot(self):
+        for args in ({"to": "甲", "text": "never"}, {"to": "甲", "dry_run": False}, {"to": ""}, {}):
+            self.assertIn("error", self.call("wechat_open_chat", **args))
+        self.assertFalse((self.home / "calls").exists())
+        self.assertEqual(self.call("wechat_open_chat", to="甲"), {
+            "state": "window_ready", "target_verified": True, "opened": True, "sent": False})
+        self.assertEqual(json.loads((self.home / "calls").read_text()), {"action": "open", "chat": "甲"})
+        self.assertFalse((self.repo / "plain").exists())
+        self.assertFalse(self.cfg.exists())
 
     def test_multi_shard_query_and_date_filter(self):
         self.assertEqual(self.bind().returncode, 0)
