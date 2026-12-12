@@ -51,6 +51,33 @@ print(json.dumps({{"received": p}}))
         self.assertTrue(status["keyboard_send"])
         self.assertNotIn("target_verified", status)
 
+    def test_untrusted_or_other_window_results_cannot_arm_close(self):
+        base = {"result": "submitted", "submitted": True, "draft_verified": True, "route": "window_keyboard",
+                "window_cleanup": "awaiting_receipt"}
+        for change in ({"route": "main_keyboard"}, {"submitted": False}, {"draft_verified": False},
+                       {"result": "local_echo_confirmed"}, {"error": "failed"}, {"window_cleanup": None}):
+            with patch.object(subprocess, "Popen") as start, \
+                    patch.object(server, "_read_submission", return_value={**base, **change}), \
+                    patch.object(server, "_finish_send") as finish:
+                _, pending = server._submit_once({"dry_run": False})
+            self.assertIsNone(pending)
+            finish.assert_called_once_with(start.return_value, False)
+            start.assert_called_once()
+
+    def test_failed_or_malformed_close_reply_is_never_retried(self):
+        with patch.object(subprocess, "Popen") as start:
+            proc = start.return_value
+            proc.returncode = 0
+            proc.communicate.return_value = (b'{"window_cleanup": "anything"}', None)
+            self.assertEqual(server._finish_send(proc, True), "close_unconfirmed")
+            proc.communicate.assert_called_once()
+            proc.communicate.reset_mock()
+            proc.poll.return_value = None
+            proc.communicate.side_effect = subprocess.TimeoutExpired("fake", 4)
+            self.assertEqual(server._finish_send(proc, True), "close_unconfirmed")
+            proc.communicate.assert_called_once()
+            proc.kill.assert_called_once()
+
     def test_portable_keyboard_submission_without_receipt_is_unknown(self):
         response = {"result": "submitted", "state": "send_outcome_unknown", "sent": None,
                     "submitted": True, "route": "window_keyboard", "retry": False}
@@ -89,6 +116,18 @@ class NativeInputTests(unittest.TestCase):
         verify = self.source.split("func verify(_ input:", 1)[1].split("func key(_ code:", 1)[0]
         for token in ("AXFocusedWindow", "AXMainWindow", "matchingIDs", "hardwareInput() == input"):
             self.assertIn(token, verify)
+
+    def test_close_only_uses_the_retained_window_button_after_ack(self):
+        native = self.source.split("final class PendingClose {", 1)[1].split("func keyboardSend(", 1)[0]
+        self.assertEqual(native.count("AXUIElementPerformAction("), 1)
+        for token in ("current.id == chat.id", "CFEqual(current.window, chat.window)", "AXCloseButton",
+                      "CFEqual($0, button)", "AXSheets", "AXFullScreen", "hardwareInput() != input",
+                      "read(STDIN_FILENO", "closeOriginal(chat)"):
+            self.assertIn(token, native)
+        close = native.split("private func closeOriginal", 1)[1]
+        for token in ("processKey(", ".key(", "targetClick(", "clip.set("):
+            self.assertNotIn(token, close)
+        self.assertNotIn('case "close', self.source)
 
     def test_capture_is_private_unique_and_removed_even_on_failure(self):
         capture = self.source.split("func screenshot(", 1)[1].split("func ocr(", 1)[0]

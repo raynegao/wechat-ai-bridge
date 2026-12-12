@@ -21,13 +21,14 @@ import html
 import json
 import os
 import re
+import select
 import sqlite3
 import subprocess
 import sys
 import time
 import unicodedata
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
@@ -47,7 +48,7 @@ from message_query import (
     time_filter,
 )
 
-VERSION = "3.3.1"
+VERSION = "3.3.2"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
@@ -1238,6 +1239,75 @@ def _run_cli(args_list, timeout=150, *, payload=None):
     return {"error": "invalid_window_tool_response"}
 
 
+def _read_submission(proc, timeout=30):
+    """Read one bounded line without consuming an eventual cleanup result."""
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) < 65536:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+            raise TimeoutError()
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\n" in chunk:
+            value = json.loads(data)
+            if isinstance(value, dict):
+                return value
+            break
+    raise ValueError("invalid_window_tool_response")
+
+
+def _finish_send(proc, verified):
+    """Close the pipe on every outcome. Only positive verification authorizes AXCloseButton."""
+    try:
+        # The Swift process retains the original window, restores focus first,
+        # then waits on this same private pipe. Never start another UI action.
+        output, _ = proc.communicate(input=b"C" if verified else None, timeout=4 if verified else 1)
+        if verified and proc.returncode == 0:
+            response = json.loads(output)
+            state = response.get("window_cleanup") if isinstance(response, dict) else None
+            if state in ("closed", "user_active", "window_changed", "close_unavailable",
+                         "close_unconfirmed", "not_confirmed"):
+                return state
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        with suppress(OSError):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        for pipe in (proc.stdin, proc.stdout):
+            with suppress(OSError):
+                pipe.close()
+    return "close_unconfirmed" if verified else "not_confirmed"
+
+
+def _submit_once(payload):
+    """Keep the original helper only if it can safely close its own submitted chat."""
+    try:
+        proc = subprocess.Popen([BUNDLED_CLI, "send-session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    except OSError:
+        return {"error": "window_tool_unavailable", "submitted": False}, None
+    keep = False
+    try:
+        proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        proc.stdin.flush()
+        ui = _read_submission(proc)
+        keep = (ui.get("result") == "submitted" and ui.get("submitted") is True
+                and ui.get("route") == "window_keyboard" and ui.get("draft_verified") is True
+                and ui.get("window_cleanup") == "awaiting_receipt" and not ui.get("error"))
+        return ui, proc if keep else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # The helper could have already posted Return. Check the database once.
+        return {"error": "invalid_window_tool_response"}, None
+    finally:
+        if not keep:
+            _finish_send(proc, False)
+
+
 def _msg_body(content):
     z = inflate_zstd(content)
     return (z if z is not None else _as_text(content)).replace("\r\n", "\n")
@@ -1368,13 +1438,15 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
     except OSError:
         lock.close()
         return {"sent": False, "error": "另一条消息正在发送，请稍后再试"}
+    pending = None
     try:
         table = store.tables.get(target["username"])
         previous_id = 0
         if table:
             previous_id = store.msg.execute(f'SELECT max(local_id) FROM "{table}"').fetchone()[0] or 0
         since = int(time.time())
-        ui = _run_cli(["send-request"], timeout=30, payload=payload)
+        ui, pending = _submit_once(payload)
+        cleanup = ui.get("window_cleanup")
         # Only the outer response describes the final outcome after database verification.
         if ui.get("result") == "submitted":
             ui = {key: ui[key] for key in ("result", "submitted", "route", "draft_verified") if key in ui}
@@ -1390,7 +1462,7 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
             timeout = SEND_VERIFY_TIMEOUT if verify_timeout is None else verify_timeout
             if timeout > 0:
                 result["verify"] = _verify_sent(target["username"], text, since, timeout, previous_id)
-            verified = result.get("verify", {}).get("verified", False)
+            verified = result.get("verify", {}).get("verified") is True
             if result.get("verify", {}).get("found_in_other_chats"):
                 result.update(sent=None, error="send_outcome_unknown", hint="其他会话也出现了相同文本，请核实，勿重发。")
             elif echo_ok or verified:
@@ -1404,8 +1476,15 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
         if result["sent"] is None:
             result["state"] = "send_outcome_unknown"
         _audit(since, len(text), result["sent"])
+        if pending is not None:
+            proc, pending = pending, None
+            result["window_cleanup"] = _finish_send(proc, result["state"] == "verified_local")
+        elif cleanup in ("editor_unverified", "window_changed"):
+            result["window_cleanup"] = cleanup
         return result
     finally:
+        if pending is not None:
+            _finish_send(pending, False)
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
 
@@ -1478,7 +1557,7 @@ TOOLS = [
     },
     {
         "name": "wechat_send_message",
-        "description": ("给单个联系人或群发送纯文本。默认只核对收件人和目标窗口。发送不操作鼠标，会短暂切换焦点。主窗口不可核对时请双击会话打开独立窗口。"
+        "description": ("给单个联系人或群发送纯文本。默认只核对收件人和目标窗口。发送不操作鼠标，会短暂切换焦点。主窗口不可核对时请双击会话打开独立窗口。确认本地发出记录后会关闭本次使用的独立窗口，如有用户操作则保留。"
                         "只有用户明确确认了收件人和全文才可传 dry_run=false。"
                         "同名或冲突会中止。sent=null 代表结果未知，须先核实，禁止自动重发。"
                         "本地回显和落库均不代表对方已读。"),

@@ -616,9 +616,140 @@ func idleInput() throws -> [UInt32] {
     throw UIProblem("user_input_detected")
 }
 
-func keyboardSend(_ target: ChatWindow, text: String) throws -> Reply {
+// Keep the exact AX object alive until the original MCP process acknowledges
+// its own new outgoing row. There is no general "close this title" command.
+final class PendingClose {
+    private var target: ChatWindow?
+    private var frame: CGRect?
+    private var input: [UInt32] = []
+    private(set) var state = "not_requested"
+
+    // Return was already posted. Nothing below may turn an uncertain delivery
+    // into a pre-submit failure. An empty editor is necessary, never sufficient.
+    func prepare(_ chat: ChatWindow, _ stamp: [UInt32], _ actions: [String: AXUIElement]) {
+        state = "editor_unverified"
+        do {
+            try chat.verify(stamp)
+            guard try enabled(actions, "A") else { return }
+            try chat.key(0, stamp, .maskCommand)
+            wait(100)
+            try chat.verify(stamp)
+            guard try enabled(actions, "A"), try !enabled(actions, "C"), try !enabled(actions, "X") else {
+                try? chat.key(124, stamp) // collapse only, never delete a remaining draft
+                return
+            }
+            arm(chat, stamp)
+        } catch { state = "window_changed" }
+    }
+
+    private func arm(_ chat: ChatWindow, _ stamp: [UInt32]) {
+        guard let bounds = wechatWindows().first(where: { $0.id == chat.id })?.bounds else {
+            state = "window_changed"
+            return
+        }
+        target = chat
+        frame = bounds
+        input = stamp
+        state = "awaiting_receipt"
+    }
+
+    // Only the close control owned by the original chat can receive AXPress.
+    // Avoid keyboard shortcuts: another window may already be in front.
+    private func closeOriginal(_ chat: ChatWindow) -> String {
+        guard !chat.app.isTerminated,
+              let current = try? ChatWindow.locate(chat.app, title: chat.title),
+              current.id == chat.id, CFEqual(current.window, chat.window),
+              let bounds = wechatWindows().first(where: { $0.id == chat.id })?.bounds,
+              bounds == frame, axValue(chat.window, "AXFullScreen") as? Bool != true,
+              axValue(chat.window, "AXModal") as? Bool != true,
+              (axValue(chat.window, "AXSheets") as? [AXUIElement] ?? []).isEmpty,
+              let children = axValue(chat.window, "AXChildren") as? [AXUIElement],
+              !children.contains(where: { axText($0, "AXRole") == "AXSheet" })
+        else { return "window_changed" }
+        guard let raw = axValue(chat.window, "AXCloseButton"),
+              CFGetTypeID(raw) == AXUIElementGetTypeID() else { return "close_unavailable" }
+        let button = raw as! AXUIElement
+        guard children.contains(where: { CFEqual($0, button) }),
+              axText(button, "AXRole") == "AXButton", axText(button, "AXSubrole") == "AXCloseButton",
+              axValue(button, "AXEnabled") as? Bool == true
+        else { return "close_unavailable" }
+        let previous = NSWorkspace.shared.frontmostApplication
+        let stamp = hardwareInput()
+        guard !interrupted(chat), let previous = previous,
+              axText(chat.window, "AXTitle") == chat.title else { return "user_active" }
+        guard AXUIElementPerformAction(button, "AXPress" as CFString) == .success else {
+            return "close_unavailable"
+        }
+        defer {
+            if hardwareInput() == stamp { restoreFront(previous, from: chat.app) }
+        }
+        let deadline = Date(timeIntervalSinceNow: 0.9)
+        repeat {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            if let windows = axValue(chat.owner, "AXWindows") as? [AXUIElement],
+               !windows.contains(where: { CFEqual($0, chat.window) }),
+               !wechatWindows().contains(where: { $0.id == chat.id }) { return "closed" }
+        } while Date() < deadline
+        return "close_unconfirmed"
+    }
+
+    private var leftWeChat = false
+    private var reactivated = false
+    @objc private func activated(_ notice: Notification) {
+        guard let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let target = target else { return }
+        if app.processIdentifier == target.app.processIdentifier { reactivated = true }
+    }
+
+    private func interrupted(_ chat: ChatWindow) -> Bool {
+        if reactivated { return true }
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != chat.app.processIdentifier {
+            leftWeChat = true
+            return false
+        }
+        return leftWeChat || hardwareInput() != input
+    }
+
+    // The parent writes a single C only after matching the outgoing database
+    // record. EOF, timeout, malformed input or user takeover leave the window.
+    func awaitReceipt() -> String {
+        guard let chat = target else { return state }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(activated(_:)),
+                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        defer { center.removeObserver(self) }
+        var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let deadline = Date(timeIntervalSinceNow: 130)
+        var cancelled = false
+        repeat {
+            if !cancelled && interrupted(chat) { cancelled = true }
+            let ready = poll(&fd, 1, 0)
+            if ready > 0 {
+                var byte: UInt8 = 0
+                guard read(STDIN_FILENO, &byte, 1) == 1, byte == UInt8(ascii: "C") else { return "not_confirmed" }
+                return cancelled ? "user_active" : closeOriginal(chat)
+            }
+            if ready < 0 && errno != EINTR { return "not_confirmed" }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        } while Date() < deadline
+        return "not_confirmed"
+    }
+}
+
+func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: PendingClose?) throws -> Reply {
     let app = target.app
-    let input = try idleInput()
+    let prior = app.isActive ? axValue(target.owner, "AXFocusedWindow") : nil
+    defer {
+        // If another WeChat window was originally active, put it back now,
+        // without waiting for database sync or raising any unrelated app.
+        if let prior = prior, !CFEqual(prior, target.window),
+           CFGetTypeID(prior) == AXUIElementGetTypeID(), app.isActive,
+           let current = axValue(target.owner, "AXFocusedWindow"), CFEqual(current, target.window),
+           hardwareInput() == input {
+            _ = AXUIElementPerformAction(prior as! AXUIElement, "AXRaise" as CFString)
+        }
+    }
     if !app.isActive {
         if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: app) }
         _ = app.activate(options: [])
@@ -689,6 +820,7 @@ func keyboardSend(_ target: ChatWindow, text: String) throws -> Reply {
     guard board.changeCount == ownedVersion else { throw UIProblem("clipboard_changed") }
     try target.key(36, input)   // sole submit point, after exact title and full draft check
     wait(180)
+    cleanup?.prepare(target, input, actions)
     // An empty editor alone cannot prove delivery. The MCP checks the new DB row.
     return ["result":"submitted", "state":"send_outcome_unknown", "sent":NSNull(), "submitted":true,
             "retry":false, "route":"window_keyboard", "draft_verified":true]
@@ -696,18 +828,27 @@ func keyboardSend(_ target: ChatWindow, text: String) throws -> Reply {
 
 // No send path clicks a point, moves the pointer, or searches an unknown chat.
 func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
-                 _ text: String, dry: Bool, confirm: Bool) throws -> Reply {
+                 _ text: String, dry: Bool, confirm: Bool, cleanup: PendingClose? = nil) throws -> Reply {
     guard !strictText(chat).isEmpty, !strictText(text).isEmpty, text.count <= 4000,
           !text.contains("\0") else { throw UIProblem("invalid_send_request") }
-    let previous = NSWorkspace.shared.frontmostApplication
-    defer { if !dry { restoreFront(previous, from: app) } }
+    var previous = NSWorkspace.shared.frontmostApplication
+    var focusStamp: [UInt32]?
+    func prepareFocus() throws -> [UInt32] {
+        let input = try idleInput()
+        if !confirm { previous = NSWorkspace.shared.frontmostApplication }
+        focusStamp = input
+        return input
+    }
+    defer {
+        if let stamp = focusStamp, hardwareInput() == stamp { restoreFront(previous, from: app) }
+    }
     if let target = try ChatWindow.locate(app, title: chat) {
         if dry {
             return ["state":"preflight_ready", "route":"window_keyboard", "dry_run":true,
                     "sent":false, "target_verified":true, "draft_checked":false]
         }
         if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
-        return try keyboardSend(target, text: text)
+        return try keyboardSend(target, text: text, input: prepareFocus(), cleanup: cleanup)
     }
     // Main-window fallback is restricted to the already open, exactly matched chat.
     // It may be unavailable on versions of WeChat which suppress screen sharing.
@@ -728,7 +869,7 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
     if dry { return ["state":"preflight_ready", "dry_run":true, "sent":false, "route":"main_keyboard",
                      "target_verified":true, "draft_checked":true] }
     if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
-    let input = try idleInput()
+    let input = try prepareFocus()
     try bringFront(app)
     let before = try usable()
     guard input == hardwareInput() else { throw UIProblem("user_input_detected") }
@@ -832,13 +973,25 @@ func cmdPortable() {
 
 // Receive only the confirmed request on stdin. The original CLI entry also uses
 // the guarded path so existing, already-running MCP processes cannot click globally.
-func cmdSendRequest(_ request: Reply) {
+func cmdSendRequest(_ request: Reply, cleanup: PendingClose? = nil) {
     do {
         guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
         guard let win = wechatWindows().first else { throw UIProblem("no_window") }
         guard let chat = request["chat"] as? String, let text = request["text"] as? String
         else { throw UIProblem("invalid_send_request") }
-        out(try guardedSend(app, win, chat, text, dry: !explicitlyLive(request), confirm: false))
+        var result = try guardedSend(app, win, chat, text, dry: !explicitlyLive(request),
+                                     confirm: false, cleanup: cleanup)
+        if let cleanup = cleanup, result["submitted"] as? Bool == true,
+           result["route"] as? String == "window_keyboard" {
+            result["window_cleanup"] = cleanup.state
+            out(result)
+            fflush(stdout)
+            if cleanup.state == "awaiting_receipt" {
+                out(["window_cleanup": cleanup.awaitReceipt()])
+            }
+        } else {
+            out(result)
+        }
     } catch let e as UIProblem {
         out(["result":"failed", "error":e.code, "detail":e.code, "sent":false, "submitted":false])
     } catch {
@@ -851,7 +1004,7 @@ func cmdSendRequest(_ request: Reply) {
 let args = CommandLine.arguments
 guard args.count >= 2 else { log("usage"); exit(1) }
 let cmd = args[1]
-if cmd == "send" || cmd == "send-request" || cmd == "portable" { _ = NSApplication.shared }
+if ["send", "send-request", "send-session", "portable"].contains(cmd) { _ = NSApplication.shared }
 func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]
@@ -911,6 +1064,11 @@ case "send":
         out(["result": "failed", "detail": "missing --chat or --text"]); break
     }
     cmdSendRequest(["chat":chat, "text":text, "dry_run":args.contains("--dry-run")])
+case "send-session":
+    guard let line = readLine(), line.utf8.count <= 65536,
+          let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Reply
+    else { out(["error":"invalid_send_request", "submitted":false]); break }
+    cmdSendRequest(request, cleanup: PendingClose())
 case "send-request":
     let data = FileHandle.standardInput.readDataToEndOfFile()
     guard data.count <= 65536, let request = try? JSONSerialization.jsonObject(with:data) as? Reply

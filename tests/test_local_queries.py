@@ -42,7 +42,8 @@ class LocalTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         # No test may trigger real UI events or syncs, even on failure.
-        for attr in ("_maybe_sync", "_maybe_wecom_sync", "_run_cli"):
+        self.real_submit = server._submit_once
+        for attr in ("_maybe_sync", "_maybe_wecom_sync", "_run_cli", "_submit_once"):
             m = patch.object(server, attr)
             setattr(self, attr, m.start())
             self.addCleanup(m.stop)
@@ -193,6 +194,7 @@ class LocalTests(unittest.TestCase):
         self.assertIn("error", server.call_tool("search_messages", {}))
         self._maybe_sync.assert_not_called()
         self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
 
     def test_dry_run_default_and_lock_probe(self):
         self.lock.touch()
@@ -200,6 +202,7 @@ class LocalTests(unittest.TestCase):
                                       "target_verified": True, "route": "window_keyboard"}
         st = self.call("wechat_send_message", to="Beta", text="test")
         self.assertTrue(st["dry_run"])
+        self._submit_once.assert_not_called()
         self.assertFalse(st["sent"])
         self.assertFalse(st["send_busy"])
         self.assertTrue(st["target_verified"])
@@ -237,6 +240,7 @@ class LocalTests(unittest.TestCase):
         result = server.call_tool("wechat_send_message", {"to": "a", "text": "test", "dry_run": False})
         self.assertFalse(result["sent"])
         self.assertIn("conflicts", result)
+        self._submit_once.assert_not_called()
         self.assertEqual(self._run_cli.call_count, 1)
         self.assertFalse(self.log.exists())
 
@@ -248,20 +252,20 @@ class LocalTests(unittest.TestCase):
         result = server.call_tool("wechat_send_message", {"to": "c1", "text": "test", "dry_run": False})
         self.assertIn("conflicts", result)
         self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
 
     def test_explicit_aborts_never_wait_resend_or_claim_success(self):
         with patch.object(server, "_verify_sent") as verify:
             for code in ("window_changed", "user_input_detected", "existing_draft", "clipboard_changed",
                          "draft_not_verified", "window_not_verified", "open_detached_chat"):
-                self._run_cli.reset_mock()
-                self._run_cli.return_value = {"result": "failed", "error": code, "submitted": False}
+                self._submit_once.reset_mock()
+                self._submit_once.return_value = ({"result": "failed", "error": code, "submitted": False}, None)
                 r = server.call_tool("wechat_send_message", {"to": "Beta", "text": "hi", "dry_run": False})
                 self.assertFalse(r["sent"])
                 self.assertFalse(r["retry"])
                 self.assertEqual(r["error"], code)
                 self.assertTrue(r["hint"])
-                self._run_cli.assert_called_once_with(["send-request"], timeout=30,
-                                                      payload={"chat": "甲乙", "text": "hi", "dry_run": False})
+                self._submit_once.assert_called_once_with({"chat": "甲乙", "text": "hi", "dry_run": False})
                 verify.assert_not_called()
         self.assertFalse(server._send_busy())
 
@@ -275,8 +279,8 @@ class LocalTests(unittest.TestCase):
                 self.assertIsNone(server._find_sent("b", "exact", 500, 5))
                 self.add("b", [(10, 500, "exact")], sender=server.SELF_SENDER_ID)
                 return {"result": "submitted", "submitted": True, "sent": None, "draft_verified": True,
-                        "state": "send_outcome_unknown", "route": "window_keyboard"}
-            self._run_cli.side_effect = simulate_submit
+                        "state": "send_outcome_unknown", "route": "window_keyboard"}, None
+            self._submit_once.side_effect = simulate_submit
             result = self.call("wechat_send_message", to="Beta", text="exact", dry_run=False, verify_timeout=1)
         self.assertTrue(result["sent"])
         self.assertTrue(result["verify"]["verified"])
@@ -286,36 +290,109 @@ class LocalTests(unittest.TestCase):
         self.assertNotIn("send_outcome_unknown", json.dumps(result))
         self.assertFalse(result["delivery_verified"])
         self.assertFalse(result["retry"])
-        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertEqual(self._submit_once.call_count, 1)
         self.assertIsNone(server._find_sent("b", "exact", 500, 10))
 
     def test_timeout_checks_receipt_without_resubmitting(self):
-        self._run_cli.return_value = {"error": "timeout"}
+        self._submit_once.return_value = ({"error": "timeout"}, None)
         with patch.object(server, "_verify_sent", return_value={"verified": False}) as verify:
             res = server.call_tool("wechat_send_message", {"to": "Beta", "text": "hi", "dry_run": False})
         self.assertIsNone(res["sent"])
         self.assertFalse(res["retry"])
         self.assertEqual(res["state"], "send_outcome_unknown")
-        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertEqual(self._submit_once.call_count, 1)
         self.assertEqual(verify.call_count, 1)
         self.assertEqual(verify.call_args.args[-1], 5)
 
     def test_unknown_echo_never_retries_and_redacts_audit(self):
-        self._run_cli.return_value = {"result": "failed", "detail": "no_echo"}
+        self._submit_once.return_value = ({"result": "failed", "detail": "no_echo"}, None)
         res = server.call_tool("wechat_send_message",
                                {"to": "Beta", "text": "sensitive", "dry_run": False, "verify_timeout": 0})
         self.assertIsNone(res["sent"])
         self.assertFalse(res["retry"])
-        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertEqual(self._submit_once.call_count, 1)
         self.assertEqual(set(json.loads(self.log.read_text())), {"time", "chars", "sent"})
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(server._find_sent("b", "NEEDLE", 300, previous_id=2))
+
+    def test_detached_session_only_closes_on_confirmed_outgoing_row(self):
+        helper = self.root / "fake-window"
+        marker = self.root / "finish"
+        helper.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+assert sys.argv[1:] == ["send-session"]
+p = json.loads(sys.stdin.buffer.readline())
+assert p == {{"chat": "甲乙", "text": "a\\nb 😀", "dry_run": False}}
+print(json.dumps({{"result": "submitted", "submitted": True, "route": "window_keyboard",
+                  "draft_verified": True, "window_cleanup": "awaiting_receipt"}}), flush=True)
+command = sys.stdin.buffer.read()
+Path(__file__).with_name("finish").write_bytes(command)
+if command == b"C": print(json.dumps({{"window_cleanup":"closed"}}))
+""")
+        helper.chmod(0o700)
+        self._submit_once.side_effect = self.real_submit
+        for verified, conflict, timeout in [(False, False, 1), (False, True, 1), (True, False, 0), (True, False, 1)]:
+            marker.unlink(missing_ok=True)
+            self._submit_once.reset_mock()
+
+            def verify(*args, verified=verified, conflict=conflict):
+                self.assertFalse(marker.exists())
+                return {"verified": verified, "found_in_other_chats": conflict}
+
+            with patch.object(server, "BUNDLED_CLI", str(helper)), patch.object(server, "_verify_sent", verify):
+                result = server.call_tool("wechat_send_message",
+                                          {"to": "Beta", "text": "a\nb 😀", "dry_run": False, "verify_timeout": timeout})
+            approved = verified and timeout and not conflict
+            self.assertEqual(marker.read_bytes(), b"C" if approved else b"")
+            self.assertEqual(result["window_cleanup"], "closed" if approved else "not_confirmed")
+            self.assertIs(result["sent"], True if approved else None)
+            self.assertFalse(result["retry"])
+            self._submit_once.assert_called_once()
+            self.assertFalse(server._send_busy())
+
+    def test_cleanup_failure_does_not_change_send_or_cause_retry(self):
+        for state in ("user_active", "close_unconfirmed", "window_changed", "close_unavailable"):
+            proc = object()
+            self._submit_once.reset_mock()
+            self._submit_once.return_value = ({"submitted": True, "result": "submitted", "route": "window_keyboard",
+                                               "draft_verified": True, "window_cleanup": "awaiting_receipt"}, proc)
+            with patch.object(server, "_verify_sent", return_value={"verified": True}), \
+                    patch.object(server, "_finish_send", return_value=state) as finish:
+                result = self.call("wechat_send_message", to="Beta", text="test", dry_run=False)
+            self.assertIs(result["sent"], True)
+            self.assertEqual(result["state"], "verified_local")
+            self.assertEqual(result["window_cleanup"], state)
+            self.assertFalse(result["retry"])
+            self._submit_once.assert_called_once()
+            finish.assert_called_once_with(proc, True)
+
+    def test_unverified_editor_stays_open_after_receipt(self):
+        self._submit_once.return_value = ({"result": "submitted", "submitted": True, "route": "window_keyboard",
+                                           "draft_verified": True, "window_cleanup": "editor_unverified"}, None)
+        with patch.object(server, "_verify_sent", return_value={"verified": True}), \
+                patch.object(server, "_finish_send") as finish:
+            result = self.call("wechat_send_message", to="Beta", text="test", dry_run=False)
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["window_cleanup"], "editor_unverified")
+        finish.assert_not_called()
+
+    def test_receipt_exception_releases_window_without_approval(self):
+        proc = object()
+        self._submit_once.return_value = ({"result": "submitted", "submitted": True, "route": "window_keyboard",
+                                           "window_cleanup": "awaiting_receipt"}, proc)
+        with patch.object(server, "_verify_sent", side_effect=RuntimeError("test")), \
+                patch.object(server, "_finish_send") as finish:
+            server.call_tool("wechat_send_message", {"to": "Beta", "text": "test", "dry_run": False})
+        finish.assert_called_once_with(proc, False)
+        self.assertFalse(server._send_busy())
 
     def test_protocol_and_notifications(self):
         req = rpc("wechat_send_message", to="Beta", text="test", dry_run=False)
         del req["id"]
         self.assertIsNone(server.handle(req))
         self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
         self._maybe_sync.assert_not_called()
         for version in server.PROTOCOLS:
             hello = server.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize",

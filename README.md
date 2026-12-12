@@ -2,13 +2,15 @@
 
 想让 Codex 帮你查微信历史、发一条消息，请用下面的 **新 Mac 完整模式**。如果只希望 AI 读取当前屏幕，请用[窗口只读模式](#agent-install)。查询结果会进入 AI 聊天，仅授权你愿意分享的数据。
 
-## 3.3.1 查询与无鼠标发送
+## 3.3.2 发送后恢复桌面
 
 **已使用原版 `wechat` 的 Mac** 可以沿用原来的启动命令和数据目录。更新整个仓库后重新连接 MCP，调用 `wechat_status` 核对 `version`。服务由多个 Python 文件组成，请一起更新。新装的 `wechat_full` 提供 6 个工具，`wechat_screen` 提供 2 个，原版 `wechat` 保留 15 个。
 
 **发送默认只预检。** `wechat_send_message` 省略 `dry_run` 或传 `true` 都不会发消息。用户确认收件人和完整正文后，才可显式传布尔值 `false`。`wechat_full` 还会要求机主在 Mac 上确认。预检会核对指定的目标窗口。若返回 `sent=null` 或 `send_outcome_unknown`，先核实原会话，禁止自动重发。界面回显和本机记录都不能证明对方已收到或已读。
 
 **发送不移动或点击鼠标。** 在微信左侧双击收件人的会话，让独立聊天窗口留在当前桌面。窗口标题必须完整且唯一。程序会短暂切换到微信并使用剪贴板，结束后尝试恢复原应用和剪贴板。如果主窗口能读屏、已打开正确的聊天且输入框有焦点，也可以在主窗口发送。详见[发送状态与处理](#send-status)。
+
+**原版 `wechat` 在确认本机发出记录后自动关闭本次使用的独立窗口。** 程序会先归还键盘焦点和剪贴板，再等记录更新。等待期间可继续使用其他应用。若你重新操作微信、窗口已换、输入框不确定为空，或消息结果未知，窗口会保留。主窗口和其他会话不会被关闭。更新后请重新连接 MCP，核对 `wechat_status.version`。
 
 ### 原版 15 个工具中的常用查询
 
@@ -244,12 +246,13 @@ claude mcp add wechat -- python3 "$PWD/server.py"
 <a id="send-status"></a>
 ## 发送状态与处理
 
-原版 `wechat` 先精确解析账号、完整备注名、昵称或微信号。同名窗口无法区分时会中止。新版调用仓库自带的 `bin/wechat-cli4x send-request`，通过标准输入传递收件人和正文。`WECHAT_CLI` 仅影响原版读屏与状态查询。`wechat_full` 使用同一窗口程序的 `portable` 命令，额外要求机主弹窗确认。
+原版 `wechat` 先精确解析账号、完整备注名、昵称或微信号。同名窗口无法区分时会中止。新版调用仓库自带的 `bin/wechat-cli4x`，预检走 `send-request`，实际提交走 `send-session`，通过标准输入传递收件人和正文。`WECHAT_CLI` 仅影响原版读屏与状态查询。`wechat_full` 使用同一窗口程序的 `portable` 命令，额外要求机主弹窗确认。
 
 1. 先用 `wechat_send_message({"to":"文件传输助手","text":"发送预检","dry_run":true})`。预检不激活微信，也不写草稿。只有 `state=preflight_ready` 且 `target_verified=true` 表示目标窗口已核对。独立窗口的输入框会在实际操作时检查。
 2. `route=window_keyboard` 表示辅助功能和系统窗口列表都找到唯一匹配的微信窗口。发送前再次核对微信进程、窗口编号、完整标题和焦点。只向微信进程发送按键。粘贴后通过全选和复制比对完整草稿，通过后按一次回车。需要微信设置为回车发送。
 3. `route=main_keyboard` 仅适用于主窗口已打开目标且能读取画面时。它用本次截图核对会话标题、输入框和新回显。不会点击搜索结果。临时截图按调用隔离，完成后删除。
 4. 发送时不要同时操作键盘或点击窗口。已有草稿不会被自动清空。中止后请检查输入框。剪贴板若在操作期间被其他应用更新，程序会保留新内容。若已主动切换到别的应用，程序不会强行切回。
+5. 收到匹配的本机记录后，原版会再次检查独立窗口身份、位置和状态，只操作该窗口自己的关闭按钮。它也会关闭你为发送手动打开的目标独立窗口。预检、主窗口发送、跳过等待（`verify_timeout=0`）以及没有实时发出记录的 `wechat_full` 都不会触发自动关窗。
 
 | 返回值 | 含义和处理 |
 |---|---|
@@ -257,6 +260,9 @@ claude mcp add wechat -- python3 "$PWD/server.py"
 | `open_detached_chat`、`window_not_verified` | 请保持正确的独立窗口在当前桌面可见，检查窗口完整标题和权限。 |
 | `existing_draft`、`draft_not_verified`、`user_input_detected` | 没有按发送键。请检查是否留有草稿并自行处理。 |
 | `state=verified_local` | 原版在指定会话中找到了发送后新增、本人发出、正文匹配的纯文本记录。 |
+| `window_cleanup=closed` | 已确认本次独立窗口消失。 |
+| `window_cleanup=user_active`、`window_changed`、`editor_unverified` | 你已接手微信、窗口发生变化或无法确认输入框为空，程序保留窗口。 |
+| `window_cleanup=not_confirmed`、`close_unavailable`、`close_unconfirmed` | 没有确认发出记录、没有可用的关闭按钮或无法确认窗口已关闭。关窗状态不改变消息结果，不要据此重发。 |
 | `local_echo_confirmed` | 主窗口中出现了新增的同文回显。回显和本机记录都不能证明送达或已读。 |
 | `sent=null`、`send_outcome_unknown` | 可能已经按下回车。请先核对原会话，禁止自动重发。独立窗口的 `wechat_full` 无法凭静态快照确认刚发出的消息。 |
 
