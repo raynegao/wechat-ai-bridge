@@ -95,13 +95,69 @@ class NativeInputTests(unittest.TestCase):
     # regressions that the fake helper cannot observe: global events and clicks.
     source = (ROOT / "wechat-cli/src/wx4x/main.swift").read_text(encoding="utf-8")
 
-    def test_no_global_events_or_pointer_operations_when_sending(self):
+    def test_no_global_events_or_pointer_operations_in_editor(self):
         for token in (".post(tap:", ".cghidEventTap", "CGWarpMouseCursorPosition", "CGDisplayMoveCursorToPoint"):
             self.assertNotIn(token, self.source)
         send = self.source.split("struct ChatWindow {", 1)[1].split("func portableCommand(", 1)[0]
         self.assertIn(".postToPid(app.processIdentifier)", send)
         for token in ("mouseEventSource:", "targetClick(", "ensureChat(", "screenPoint(", "scrollWheelEvent2Source:"):
             self.assertNotIn(token, send)
+
+    def test_auto_open_never_uses_global_mouse_input_or_return(self):
+        opener = self.source.split("struct ChatSurface:", 1)[1].split("struct ChatWindow {", 1)[0]
+        self.assertIn("NSEvent.mouseEvent(", opener)
+        self.assertIn("native.windowNumber == Int(id)", opener)
+        self.assertIn("event.location == point", opener)
+        self.assertIn("try Self.windows(app).contains(self)", opener)
+        self.assertIn("hardwareInput() == input", opener)
+        surface, rest = opener.split("struct OrderCheck {", 1)
+        self.assertEqual(surface.count(".postToPid(app.processIdentifier)"), 2)
+        self.assertEqual(rest.count(".postToPid(app.processIdentifier)"), 1)
+        self.assertIn("keyboardSetUnicodeString(", rest)
+        for word in ("mouseEventSource:", ".mouseMoved", "mouseDragged", "targetClick(", "clip.set(text)",
+                     "processKey(app,36", "queryKey(36", "targetKey(", "keyboardSend(", "cmdSend"):
+            self.assertNotIn(word, opener)
+        self.assertNotIn(".mouseMoved", self.source)
+        self.assertEqual(self.source.count("NSEvent.mouseEvent("), 1)
+
+    def test_auto_open_requires_query_order_and_a_distinct_exact_new_window(self):
+        opener = self.source.split("struct ChatOpener {", 1)[1].split("struct ChatWindow {", 1)[0]
+        search, opening = opener.split("func open(_ input:", 1)
+        for check in ("AXFocusedWindow", "AXDialog", "panel.id", "AXMenuItemCmdChar", "search_layout_unknown",
+                      "board.string(forType:.string) == order.title", "copy != saved", "clipboard_changed"):
+            self.assertIn(check, search)
+        self.assertLess(search.index("copy != saved"), search.index("try results.select("))
+        self.assertLess(opening.index("try order.verify(selected)"), opening.index("try surface.select("))
+        self.assertLess(opening.index("try chat.verifyIdentity(input,front:previous)"), opening.index("return chat"))
+        for check in ("oldIDs", "ids.count == 1", "ids.contains(chat.id)", "!CFEqual(chat.window,main)",
+                      "ChatWindow.locate(app,title:order.title)", "hardwareInput() == input"):
+            self.assertIn(check, opening)
+        self.assertEqual(opening.count("try surface.select("), 2)
+
+    def test_open_releases_focus_before_sync_and_does_not_reactivate_to_detach(self):
+        opener = self.source.split("struct ChatOpener {", 1)[1].split("struct ChatWindow {", 1)[0]
+        after = opener.split("restoreFront(previous,from:app)", 1)[1]
+        self.assertIn("try order.verify(selected)", after)
+        self.assertIn("try checkMain(input,front:previous)", after)
+        self.assertNotIn(".activate(", after)
+        self.assertNotIn("activateMain(", after)
+        self.assertNotIn("clip.set(", opener)
+        self.assertIn("keyboardSetUnicodeString(", opener)
+        self.assertIn("if board.changeCount == copy { clip.restore() }", opener)
+        self.assertIn("event.postToPid(app.processIdentifier)", opener)
+        self.assertIn("hardwareInput() == input", after)
+
+    def test_auto_open_only_and_dry_run_have_no_submit_path(self):
+        open_only = self.source.split("func cmdOpenChat()", 1)[1].split("func cmdSendRequest(", 1)[0]
+        self.assertIn('Set(obj.keys).isSubset(of:["chat","target_token"])', open_only)
+        for action in ("guardedSend(", "keyboardSend(", "processKey(", "target.key(", 'obj["text"]'):
+            self.assertNotIn(action, open_only)
+        send = self.source.split("func guardedSend(", 1)[1].split("func explicitlyLive(", 1)[0]
+        attempt = send.split("let opener = try ChatOpener(", 1)[1].split("} catch let problem", 1)[0]
+        self.assertIn('if !confirm {', send)
+        self.assertLess(attempt.index('return ["state":"auto_open_available"'), attempt.index("try prepareFocus()"))
+        self.assertLess(attempt.index("try opener.open("), attempt.index("try keyboardSend("))
+        self.assertEqual(attempt.count("try keyboardSend("), 1)
 
     def test_window_draft_and_input_checks_precede_single_return(self):
         keyboard = self.source.split("func keyboardSend(", 1)[1].split("func guardedSend(", 1)[0]
@@ -113,7 +169,9 @@ class NativeInputTests(unittest.TestCase):
         self.assertIn("board.changeCount == ownedVersion", before)
         key = self.source.split("func key(_ code:", 1)[1].split("func editorActions(", 1)[0]
         self.assertLess(key.index("try verify(input)"), key.index("try processKey("))
-        verify = self.source.split("func verify(_ input:", 1)[1].split("func key(_ code:", 1)[0]
+        verify = self.source.split("func verifyIdentity(_ input:", 1)[1].split("func key(_ code:", 1)[0]
+        self.assertIn("guard app.isActive else", verify)
+        self.assertIn("try verifyIdentity(input,front:app)", verify)
         for token in ("AXFocusedWindow", "AXMainWindow", "matchingIDs", "hardwareInput() == input"):
             self.assertIn(token, verify)
 
@@ -132,5 +190,6 @@ class NativeInputTests(unittest.TestCase):
     def test_capture_is_private_unique_and_removed_even_on_failure(self):
         capture = self.source.split("func screenshot(", 1)[1].split("func ocr(", 1)[0]
         self.assertNotIn("/tmp/wechat4x-shot", capture)
+        self.assertLess(capture.index("guard !win.sharingDisabled"), capture.index("screencapture"))
         for token in ("UUID()", "0o700", "defer", "removeItem", "p.terminationStatus == 0"):
             self.assertIn(token, capture)

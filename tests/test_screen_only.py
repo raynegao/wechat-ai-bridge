@@ -68,7 +68,8 @@ esac
                 self.assertNotIn("chat", tools["wechat_read_screen"]["inputSchema"]["properties"])
                 self.assertEqual(body(status)["mode"], "screen_only")
             else:
-                self.assertEqual(len(tools), 15)
+                self.assertEqual(len(tools), 16)
+                self.assertIn("wechat_open_chat", tools)
                 self.assertEqual(body(status)["db_missing"], ["message_0.db", "contact.db"])
             self.assertEqual(body(status)["state"], "ready")
             self.assertEqual(body(read)["messages"], [{"text": "测试"}])
@@ -80,7 +81,7 @@ esac
     def test_direct_calls_cannot_bypass_read_only(self):
         (self.root / "wecom_keys.json").touch()
         requests = [call("wechat_send_message", to="demo", text="test"),
-                    call("list_chats"), call("wecom_list_chats"),
+                    call("list_chats"), call("wecom_list_chats"), call("wechat_open_chat", to="demo"),
                     call("wechat_read_screen", chat="demo"), call("wechat_status", debug=True)]
         for invalid in (False, 0, 51, "--chat", None):
             requests.append(call("wechat_read_screen", limit=invalid))

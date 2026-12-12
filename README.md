@@ -2,20 +2,23 @@
 
 想让 Codex 帮你查微信历史、发一条消息，请用下面的 **新 Mac 完整模式**。如果只希望 AI 读取当前屏幕，请用[窗口只读模式](#agent-install)。查询结果会进入 AI 聊天，仅授权你愿意分享的数据。
 
-## 3.3.2 发送后恢复桌面
+## 3.4.0 自动打开独立聊天窗口
 
-**已使用原版 `wechat` 的 Mac** 可以沿用原来的启动命令和数据目录。更新整个仓库后重新连接 MCP，调用 `wechat_status` 核对 `version`。服务由多个 Python 文件组成，请一起更新。新装的 `wechat_full` 提供 6 个工具，`wechat_screen` 提供 2 个，原版 `wechat` 保留 15 个。
+**已使用原版 `wechat` 的 Mac** 可以沿用原来的启动命令和数据目录。更新整个仓库后重新连接 MCP，调用 `wechat_status` 核对 `version`。服务由多个 Python 文件组成，请一起更新。新装的 `wechat_full` 提供 6 个工具，`wechat_screen` 提供 2 个，原版 `wechat` 提供 16 个。
 
-**发送默认只预检。** `wechat_send_message` 省略 `dry_run` 或传 `true` 都不会发消息。用户确认收件人和完整正文后，才可显式传布尔值 `false`。`wechat_full` 还会要求机主在 Mac 上确认。预检会核对指定的目标窗口。若返回 `sent=null` 或 `send_outcome_unknown`，先核实原会话，禁止自动重发。界面回显和本机记录都不能证明对方已收到或已读。
+**发送默认只预检。** `wechat_send_message` 省略 `dry_run` 或传 `true` 都不会发消息。用户确认收件人和完整正文后，才可显式传布尔值 `false`。`wechat_full` 还会要求机主在 Mac 上确认。已开窗口会核对身份，没有独立窗口时会检查能否自动打开。若返回 `sent=null` 或 `send_outcome_unknown`，先核实原会话，禁止自动重发。界面回显和本机记录都不能证明对方已收到或已读。
 
-**发送不移动或点击鼠标。** 在微信左侧双击收件人的会话，让独立聊天窗口留在当前桌面。窗口标题必须完整且唯一。程序会短暂切换到微信并使用剪贴板，结束后尝试恢复原应用和剪贴板。如果主窗口能读屏、已打开正确的聊天且输入框有焦点，也可以在主窗口发送。详见[发送状态与处理](#send-status)。
+**原版 `wechat` 可在 Mac 微信 4.2.x 中自动开窗。** 微信主窗口需在当前桌面可见，可以被其他应用遮挡。只想打开聊天时用 `wechat_open_chat({"to":"文件传输助手"})`。它不接收正文，已开窗口会复用。发消息时直接使用 `wechat_send_message`，确认发送后会按需打开窗口，不必另外调用开窗工具。
+
+应用只向微信进程的指定窗口发送选择和双击事件，系统鼠标指针不动。搜索和核对消息输入框需要短暂切换前台。程序会恢复原应用和剪贴板，在后台核对会话顺序、打开和关闭独立窗口。选中会话会改变微信当前聊天，也可能改变未读标记、搜索历史和排序。请勿在操作中同时编辑微信。详见[发送状态与处理](#send-status)。
 
 **原版 `wechat` 在确认本机发出记录后自动关闭本次使用的独立窗口。** 程序会先归还键盘焦点和剪贴板，再等记录更新。等待期间可继续使用其他应用。若你重新操作微信、窗口已换、输入框不确定为空，或消息结果未知，窗口会保留。主窗口和其他会话不会被关闭。更新后请重新连接 MCP，核对 `wechat_status.version`。
 
-### 原版 15 个工具中的常用查询
+### 原版常用工具
 
 | 需要 | 调用示例 |
 |---|---|
+| 只打开一个聊天 | `wechat_open_chat({"to":"文件传输助手"})`，返回 `opened=true` 表示新打开，`false` 表示复用。 |
 | 找最近活跃的会话 | `list_chats({"order":"recent","limit":10})`，省略 `order` 仍按消息数排序。 |
 | 限定会话和日期查词 | `search_messages({"chat":"示例群","query":"进度","since":"2026-03-01","before":"2026-04-01","paged":true})` |
 | 查看命中前后的对话 | 将命中的 `chat` 和 `id` 传给 `chat_history`，例如 `{"chat":"示例群","around_id":42,"limit":9}`。返回结果含目标消息，按时间倒序。 |
@@ -136,7 +139,7 @@ bash install.sh --screen-only
 
 ## 原版工程与原开发环境说明
 
-原来不带参数启动的 `server.py` 仍列出 **15 个**工具，依赖原开发机已有的数据和同步环境。以下为历史工程记录。新 Mac 请使用页首的 `--full` 或 `--screen-only` 指令，无需执行下文步骤。
+原来不带参数启动的 `server.py` 列出 **16 个**工具，依赖原开发机已有的数据和同步环境。以下为历史工程记录。新 Mac 请使用页首的 `--full` 或 `--screen-only` 指令，无需执行下文步骤。
 
 [移植适配](./移植适配.md) · [早期完整模式实测记录](./完整攻略.md)
 
@@ -144,7 +147,7 @@ bash install.sh --screen-only
 
 - 微信 **4.2.1** 运行中；读走本地解密库（launchd 每 30s 同步），发走 `~/tools/wechat-cli/wechat-cli4x` 界面驱动（截图+OCR+CGEvent，已适配 4.2.x 无辅助功能树的情况）
 - 数据目录：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_EXAMPLE/db_storage/`
-- MCP 服务 15 个工具：读（list_chats / recent_messages / chat_history / search_messages / search_contacts / chat_media / get_media）、发（wechat_send_message）、状态兜底（wechat_status / wechat_read_screen）、企业微信（wecom_* 5 个）
+- 当前 MCP 提供 16 个工具，包括读（list_chats / recent_messages / chat_history / search_messages / search_contacts / chat_media / get_media）、开窗和发送（wechat_open_chat / wechat_send_message）、状态兜底（wechat_status / wechat_read_screen）、企业微信（wecom_* 5 个）
 - 本机接入清单：`~/AI共享进度/工具/mcp清单.json` 的 `wechat` 条目（env 带 `WECHAT_CLI`）
 
 ## 架构
@@ -249,14 +252,18 @@ claude mcp add wechat -- python3 "$PWD/server.py"
 原版 `wechat` 先精确解析账号、完整备注名、昵称或微信号。同名窗口无法区分时会中止。新版调用仓库自带的 `bin/wechat-cli4x`，预检走 `send-request`，实际提交走 `send-session`，通过标准输入传递收件人和正文。`WECHAT_CLI` 仅影响原版读屏与状态查询。`wechat_full` 使用同一窗口程序的 `portable` 命令，额外要求机主弹窗确认。
 
 1. 先用 `wechat_send_message({"to":"文件传输助手","text":"发送预检","dry_run":true})`。预检不激活微信，也不写草稿。只有 `state=preflight_ready` 且 `target_verified=true` 表示目标窗口已核对。独立窗口的输入框会在实际操作时检查。
-2. `route=window_keyboard` 表示辅助功能和系统窗口列表都找到唯一匹配的微信窗口。发送前再次核对微信进程、窗口编号、完整标题和焦点。只向微信进程发送按键。粘贴后通过全选和复制比对完整草稿，通过后按一次回车。需要微信设置为回车发送。
-3. `route=main_keyboard` 仅适用于主窗口已打开目标且能读取画面时。它用本次截图核对会话标题、输入框和新回显。不会点击搜索结果。临时截图按调用隔离，完成后删除。
-4. 发送时不要同时操作键盘或点击窗口。已有草稿不会被自动清空。中止后请检查输入框。剪贴板若在操作期间被其他应用更新，程序会保留新内容。若已主动切换到别的应用，程序不会强行切回。
-5. 收到匹配的本机记录后，原版会再次检查独立窗口身份、位置和状态，只操作该窗口自己的关闭按钮。它也会关闭你为发送手动打开的目标独立窗口。预检、主窗口发送、跳过等待（`verify_timeout=0`）以及没有实时发出记录的 `wechat_full` 都不会触发自动关窗。
+2. `state=auto_open_available` 表示可尝试自动开窗。预检时 `target_verified=false`，尚未操作窗口。真正开窗时只在微信搜索框输入唯一的会话标题，回读并比对搜索词，检查本地会话索引中目标是否独占首位，再向对应主窗口发送双击事件。新窗口必须具有相符的标题、进程、独立窗口编号和焦点。搜索候选本身不能授权发消息。若排序冲突或窗口检查失败，程序停止，不会尝试下一行。
+3. 实发时 `route=window_keyboard` 表示辅助功能和系统窗口列表都找到唯一匹配的微信窗口。发送前再次核对微信进程、窗口编号、完整标题和焦点。只向微信进程发送按键。粘贴后通过全选和复制比对完整草稿，通过后按一次回车。需要微信设置为回车发送。
+4. `route=main_keyboard` 仅适用于主窗口已打开目标且能读取画面时。它用本次截图核对会话标题、输入框和新回显。不会点击搜索结果。临时截图按调用隔离，完成后删除。
+5. 发送时不要同时操作键盘或点击窗口。已有草稿不会被自动清空。中止后请检查输入框。剪贴板若在操作期间被其他应用更新，程序会保留新内容。若已主动切换到别的应用，程序不会强行切回。
+6. 收到匹配的本机记录后，原版会再次检查独立窗口身份、位置和状态，只操作该窗口自己的关闭按钮。它也会关闭你为发送手动打开的目标独立窗口。预检、主窗口发送、跳过等待（`verify_timeout=0`）以及没有实时发出记录的 `wechat_full` 都不会触发自动关窗。
 
 | 返回值 | 含义和处理 |
 |---|---|
-| `window_capture_blocked` | 主窗口无法读屏。可双击左侧会话打开独立窗口，直接针对收件人预检。 |
+| `window_capture_blocked` | 主窗口无法读屏。原版仍可预检自动开窗条件，不需要降低微信隐私设置。 |
+| `window_ready` | 已打开或复用目标独立窗口，没有写入或发送消息。 |
+| `main_window_busy`、`search_layout_unknown` | 请先退出已有搜索、弹窗或全屏模式。未识别的布局不会继续操作。 |
+| `selection_not_verified`、`auto_open_ambiguous` | 搜索词不能唯一对应联系人，或本地会话顺序未确认。可以手动打开独立窗口再预检。 |
 | `open_detached_chat`、`window_not_verified` | 请保持正确的独立窗口在当前桌面可见，检查窗口完整标题和权限。 |
 | `existing_draft`、`draft_not_verified`、`user_input_detected` | 没有按发送键。请检查是否留有草稿并自行处理。 |
 | `state=verified_local` | 原版在指定会话中找到了发送后新增、本人发出、正文匹配的纯文本记录。 |
@@ -266,4 +273,6 @@ claude mcp add wechat -- python3 "$PWD/server.py"
 | `local_echo_confirmed` | 主窗口中出现了新增的同文回显。回显和本机记录都不能证明送达或已读。 |
 | `sent=null`、`send_outcome_unknown` | 可能已经按下回车。请先核对原会话，禁止自动重发。独立窗口的 `wechat_full` 无法凭静态快照确认刚发出的消息。 |
 
-原版同一时间只允许发送一条。默认等待本机记录 60 秒，`verify_timeout=0` 表示跳过等待。`send-audit.log` 新记录只保存时间、字数和结果。源码、编译和预检命令见 [微信窗口工具](wechat-cli/README.md)。
+原版自动开窗使用随仓库提供的窗口工具、联系人库和会话库，已在中文版 Mac 微信 4.2.1 验证。界面布局、置顶列表或新消息可能改变行位置。只有通过最终窗口核验才会进入编辑器。旧客户端如未列出 `wechat_open_chat`，请重新连接后使用。独立安装的 `wechat_full` 与只读的 `wechat_screen` 不使用本机实时会话索引。
+
+开窗用 `sync.sh --window-index` 单独刷新会话和联系人。列表延迟时在后台等待一次更新，时间戳只用来决定何时刷新，仍需重新核对账号和排序。文本查询和发送确认使用 `sync.sh --db-only`。两种按需刷新均使用已有本机离线配置和独立临时目录。附件查询和常规后台同步仍导出媒体，消息与媒体分别记录更新时间。原版同一时间只允许发送一条。默认等待本机记录 60 秒，`verify_timeout=0` 表示跳过等待。`send-audit.log` 新记录只保存时间、字数和结果。源码、编译和预检命令见 [微信窗口工具](wechat-cli/README.md)。

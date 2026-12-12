@@ -48,7 +48,7 @@ from message_query import (
     time_filter,
 )
 
-VERSION = "3.3.2"
+VERSION = "3.4.0"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
@@ -1121,17 +1121,27 @@ class WeComStore:
 
 # ---------------------------------------------------------------- sync
 
-def _maybe_sync():
-    """plain/.updated 超过 SYNC_MAX_AGE 秒 -> 后台跑 sync.sh 再重建 Store"""
-    stamp = os.path.join(PLAIN_DIR, ".updated")
+def _maybe_sync(*, db_only=False, window_only=False):
+    """数据库与媒体分开判断新鲜度，查文字不等待整批附件导出。"""
+    if window_only:
+        try:
+            age = time.time() - min(os.path.getmtime(CONTACT_DB), os.path.getmtime(os.path.join(PLAIN_DIR, "session.db")))
+            if 0 <= age <= SYNC_MAX_AGE:
+                return None
+        except OSError:
+            pass
+        return _refresh_database(6, window_only=True)
+    stamp = os.path.join(PLAIN_DIR, ".updated" if db_only else ".media-updated")
     try:
         age = time.time() - os.path.getmtime(stamp) if os.path.exists(stamp) else 1e9
     except OSError:
         age = 1e9
-    if age <= SYNC_MAX_AGE:
+    if 0 <= age <= SYNC_MAX_AGE:
         return None
+    if db_only:
+        return _refresh_database(SYNC_TIMEOUT)
     try:
-        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT], timeout=SYNC_TIMEOUT, check=False,
+        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT], stdin=subprocess.DEVNULL, timeout=SYNC_TIMEOUT, check=False,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -1166,18 +1176,22 @@ SEND_SEARCHABLE_TYPES = (1, 2, 5, 6, 7)
 SEND_ALIASES = {"文件传输助手": "filehelper", "filehelper": "filehelper"}
 
 
-def _resolve_send_target(store, to):
+def _resolve_send_target(contacts, to):
     """精确解析账号，再核对完整窗口标题。即使用 wxid 指定，标题也必须唯一。"""
     to = (to or "").strip()
     if not to:
         return {"error": "缺少收件人 to"}
     try:
-        rows = store.ct.execute(
+        rows = contacts.execute(
             "SELECT username, remark, nick_name, alias, local_type, delete_flag FROM contact").fetchall()
     except sqlite3.Error as e:
         return {"error": f"读联系人库失败: {e}"}
     info = {r[0]: r for r in rows}
     searchable = [r for r in rows if r[4] in SEND_SEARCHABLE_TYPES and not r[5]]
+
+    def display(uid):
+        row = info[uid]
+        return row[1] or row[2] or row[3] or uid
 
     if to in SEND_ALIASES:
         uname = SEND_ALIASES[to]
@@ -1186,10 +1200,10 @@ def _resolve_send_target(store, to):
     else:
         exact = sorted({r[0] for r in searchable if to in (r[1] or "", r[2] or "", r[3] or "")})
         if len(exact) > 1:
-            return {"ambiguous": [{"username": u, "display": store.display(u)} for u in exact[:10]],
+            return {"ambiguous": [{"username": u, "display": display(u)} for u in exact[:10]],
                     "hint": "多个联系人同名，请改用 username（wxid）指定"}
         if not exact:
-            near = [{"username": r[0], "display": store.display(r[0])} for r in searchable
+            near = [{"username": r[0], "display": display(r[0])} for r in searchable
                     if to.lower() in f"{r[1] or ''}|{r[2] or ''}|{r[3] or ''}".lower()][:10]
             return {"error": f"没有备注/昵称/微信号完全等于「{to}」的联系人或群",
                     "candidates": near, "hint": "确认收件人后用完整备注名或 username 重试"}
@@ -1199,11 +1213,11 @@ def _resolve_send_target(store, to):
     if row is None:
         return {"error": f"联系人库里没有 {uname}"}
     if row[4] not in SEND_SEARCHABLE_TYPES or row[5]:
-        return {"error": f"{store.display(uname)}（{uname}）不属于可发送的联系人或群"}
+        return {"error": f"{display(uname)}（{uname}）不属于可发送的联系人或群"}
     keyword = (row[1] or row[2] or "").strip()
     if not keyword:
         return {"error": f"{uname} 没有备注和昵称，无法确认窗口标题"}
-    # No first-hit search. Similar titles are safe, identical titles are ambiguous.
+    # A search candidate cannot authorize delivery. The actual title must be unique.
     def title_key(label):
         # Swift compares canonically equivalent strings as equal.
         return unicodedata.normalize("NFC", (label or "").strip().casefold())
@@ -1212,10 +1226,176 @@ def _resolve_send_target(store, to):
     clash = [r for r in searchable if r[0] != uname and kw in (title_key(r[1]), title_key(r[2]))]
     if clash:
         return {"error": "多个联系人或群使用相同会话标题，无法核对收件人",
-                "conflicts": [{"username": r[0], "display": store.display(r[0])} for r in clash[:10]],
+                "conflicts": [{"username": r[0], "display": display(r[0])} for r in clash[:10]],
                 "hint": "可在微信里给目标设一个独有的备注名后重试"}
-    return {"username": uname, "display": store.display(uname), "keyword": keyword,
-            "is_group": store.is_group(uname)}
+    return {"username": uname, "display": display(uname), "keyword": keyword,
+            "is_group": Store.is_group(uname)}
+
+
+def _order_row(username):
+    """Only session ordering and draft presence. Do not fetch any messages or drafts."""
+    path = os.path.join(PLAIN_DIR, "session.db")
+    with closing(_open_reader(path)) as db:
+        latest = db.execute(
+            "SELECT username,sort_timestamp FROM SessionTable WHERE is_hidden=0 "
+            "ORDER BY sort_timestamp DESC LIMIT 2").fetchall()
+        row = db.execute(
+            "SELECT sort_timestamp, coalesce(length(draft),0)>0 FROM SessionTable "
+            "WHERE username=? AND is_hidden=0", (username,)).fetchone()
+        draft = db.execute(
+            "SELECT 1 FROM SessionDraft WHERE username=? AND length(draft_data)>0 LIMIT 1",
+            (username,)).fetchone()
+        first = (latest and latest[0][0] == username
+                 and (len(latest) == 1 or latest[0][1] > latest[1][1]))
+        return (bool(first), int(row[0] or 0) if row else 0, bool(draft or (row and row[1])),
+                int(latest[0][1] or 0) if latest else 0)
+
+
+def _window_identity(title):
+    """Resolve the same exact, unique account as the sender. Never return account data to the CLI."""
+    if not isinstance(title, str) or not 1 <= len(title) <= 128 or not title.isprintable() or title.strip() != title:
+        return None
+    with closing(_open_reader(CONTACT_DB)) as contacts:
+        target = _resolve_send_target(contacts, title)
+        if target.get("keyword") != title:
+            return None
+        return target["username"]
+
+
+def _refresh_database(timeout, *, window_only=False):
+    """Reuse the local sync, without doing unrelated media work on the UI path."""
+    if not os.path.isfile(SYNC_SCRIPT) or timeout <= 0:
+        return False
+    try:
+        mode = "--window-index" if window_only else "--db-only"
+        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT, mode], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _source_file(relative):
+    """Only stat the main file to notice a checkpoint. Content still comes from the bridge."""
+    root = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+    try:
+        paths = list(root.glob("wxid_*/db_storage/" + relative))
+        if len(paths) == 1:
+            return paths[0]
+    except OSError:
+        pass
+    return None
+
+
+def _revision(path):
+    if path:
+        try:
+            st = os.stat(path)
+            return st.st_ino, st.st_mtime_ns
+        except OSError:
+            pass
+    return None
+
+
+def _wait_for_session(source, before, deadline):
+    # WeChat may batch its update for ~10s. Wait off the foreground, without pressing
+    # another key or repeatedly running sync. The mtime by itself never proves a match.
+    if not before:
+        time.sleep(min(1.3, max(0, deadline - time.monotonic())))
+        return
+    while _revision(source) == before:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def _window_order(request):
+    """Read-only before searching. A second check binds the selected row to the same contact."""
+    if set(request) - {"title", "phase", "ready", "token", "first", "stamp", "selected_ms"}:
+        return {"error": "selection_not_verified"}
+    title = request.get("title")
+    username = _window_identity(title)
+    if not username:
+        return {"error": "auto_open_ambiguous"}
+    token = hashlib.sha256(username.encode()).hexdigest()
+    first, stamp, draft, _ = _order_row(username)
+    if draft:
+        return {"error": "existing_draft"}
+    if request.get("phase") == "plan":
+        return {"ready": True, "token": token, "first": first, "stamp": stamp}
+    selected_ms = request.get("selected_ms")
+    if (request.get("phase") != "selected" or request.get("token") != token
+            or type(request.get("first")) is not bool or type(request.get("stamp")) is not int
+            or type(selected_ms) is not int
+            or not 0 <= time.time() * 1000 - selected_ms < 15000):
+        return {"error": "selection_not_verified"}
+    since = selected_ms // 1000
+    started = time.monotonic()
+    age = max(0, time.time() - selected_ms / 1000)
+    # Leave room for the second snapshot and the driver's own 17s timeout.
+    settle_by = started + max(0, 10.7 - age)
+    source = _source_file("session/session.db")
+    before = _revision(source)
+    # A cached ranking from before the search cannot prove which row is now first.
+    # A regular sync publishes the local DB via rename. Do not start a second UI operation.
+    path = os.path.join(PLAIN_DIR, "session.db")
+    stale = os.stat(path).st_mtime_ns < selected_ms * 1_000_000 or stamp < since - 1
+    if stale and not _refresh_database(6, window_only=True):
+        return {"error": "selection_not_verified"}
+    for attempt in range(2):
+        if os.stat(path).st_mtime_ns < selected_ms * 1_000_000 or _window_identity(title) != username:
+            break
+        first, stamp, draft, head = _order_row(username)
+        if draft:
+            return {"error": "existing_draft"}
+        # Re-selecting a chat that was already first may leave its original timestamp unchanged.
+        already_first = request["first"] and request["stamp"] == stamp and stamp > 0
+        if first and (stamp >= since - 1 or already_first):
+            return {"selected": True, "token": token}
+        # Only a still-old ranking can be waiting on WeChat's delayed update.
+        # A tie, newer message or identity change must stop, never try another row.
+        if attempt or first or head >= since - 1 or stamp != request["stamp"]:
+            break
+        _wait_for_session(source, before, settle_by)
+        remaining = started + 15.5 - time.monotonic()
+        if remaining < 1 or not _refresh_database(min(5, remaining), window_only=True):
+            break
+    return {"error": "selection_not_verified"}
+
+
+def _window_order_main():
+    # A private, one-shot input channel for the bundled driver, separate from MCP and message submission.
+    try:
+        data = sys.stdin.buffer.read(4097)
+        request = json.loads(data) if len(data) <= 4096 else None
+        result = _window_order(request) if isinstance(request, dict) else {}
+    except (OSError, sqlite3.Error, TypeError, ValueError, subprocess.SubprocessError, RuntimeError, OverflowError):
+        result = {}
+    print(json.dumps(result or {"error": "selection_not_verified"}))
+
+
+def _window_payload(target):
+    return {"chat": target["keyword"], "target_token": hashlib.sha256(target["username"].encode()).hexdigest()}
+
+
+def wechat_open_chat(to):
+    """Open or reuse a verified chat. The native command accepts no text or send options."""
+    with closing(_open_reader(CONTACT_DB)) as contacts:
+        target = _resolve_send_target(contacts, to)
+    if "username" not in target:
+        return {"sent": False, **target}
+    from full_mode import HINTS
+    ui = _run_cli(["open-chat"], timeout=32, payload=_window_payload(target))
+    if (ui.get("state") == "window_ready" and ui.get("target_verified") is True
+            and ui.get("sent") is False and type(ui.get("opened")) is bool and not ui.get("error")):
+        return {"state": "window_ready", "opened": ui["opened"], "target_verified": True,
+                "target": target, "sent": False}
+    code = ui.get("error")
+    if not isinstance(code, str) or code not in HINTS and code not in SCREEN_HINTS:
+        code = "window_not_verified"
+    return {"sent": False, "error": code, "target_verified": False, "retry": False,
+            "hint": HINTS.get(code) or SCREEN_HINTS.get(code, "未核实独立窗口，请检查微信当前状态。")}
 
 
 def _run_cli(args_list, timeout=150, *, payload=None):
@@ -1239,7 +1419,7 @@ def _run_cli(args_list, timeout=150, *, payload=None):
     return {"error": "invalid_window_tool_response"}
 
 
-def _read_submission(proc, timeout=30):
+def _read_submission(proc, timeout=35):
     """Read one bounded line without consuming an eventual cleanup result."""
     deadline = time.monotonic() + timeout
     data = bytearray()
@@ -1362,6 +1542,9 @@ def _find_misdelivered(text, since_ts):
 def _verify_sent(uname, text, since_ts, timeout, previous_id=0):
     deadline = time.monotonic() + max(0, timeout)
     last_err = None
+    refreshes = 0
+    source = _source_file("message/message_0.db") if timeout >= 8 else None
+    checkpoint = _revision(source)
     while True:
         try:
             hit = _find_sent(uname, text, since_ts, previous_id)
@@ -1372,6 +1555,14 @@ def _verify_sent(uname, text, since_ts, timeout, previous_id=0):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        # Give the first snapshot a chance, then refresh once more only on a
+        # later checkpoint. Neither branch can start a UI action or resend.
+        if remaining >= 8 and (refreshes == 0 or (
+                refreshes == 1 and checkpoint and _revision(source) not in (None, checkpoint))):
+            refreshes += 1
+            if _refresh_database(6):
+                continue
+            remaining = max(0, deadline - time.monotonic())
         time.sleep(min(3, remaining))
     res = {"verified": False, "waited_s": timeout}
     if last_err:
@@ -1413,17 +1604,22 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
         return {"sent": False, "error": "text 不能为空"}
     if len(text) > SEND_MAX_LEN:
         return {"sent": False, "error": f"text 超过 {SEND_MAX_LEN} 字，请拆分"}
-    target = _resolve_send_target(store, to)
+    target = _resolve_send_target(store.ct, to)
     if "username" not in target:
         return {"sent": False, **target}
     from full_mode import HINTS
-    payload = {"chat": target["keyword"], "text": text, "dry_run": dry_run is not False}
+    payload = {**_window_payload(target), "text": text, "dry_run": dry_run is not False}
     if payload["dry_run"]:
         ui = _run_cli(["send-request"], timeout=30, payload=payload)
         ready = (ui.get("state") == "preflight_ready" and ui.get("target_verified") is True
                  and ui.get("dry_run") is True and ui.get("sent") is False and not ui.get("error"))
         status = {"version": VERSION, "sent": False, "dry_run": True, "target": target,
                   "send_busy": _send_busy(), "target_verified": ready}
+        if (ui.get("state") == "auto_open_available" and ui.get("auto_open") is True
+                and ui.get("target_verified") is False and ui.get("dry_run") is True
+                and ui.get("sent") is False and not ui.get("error")):
+            return {**status, "state": "auto_open_available", "auto_open": True, "draft_checked": False,
+                    "note": "可自动开窗。预检未切换窗口、输入或发送。确认发送时将自动打开并重新核对独立窗口。"}
         if ready:
             return {**status, "state": "preflight_ready", "route": ui.get("route"),
                     "draft_checked": ui.get("draft_checked", False),
@@ -1449,7 +1645,7 @@ def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
         cleanup = ui.get("window_cleanup")
         # Only the outer response describes the final outcome after database verification.
         if ui.get("result") == "submitted":
-            ui = {key: ui[key] for key in ("result", "submitted", "route", "draft_verified") if key in ui}
+            ui = {key: ui[key] for key in ("result", "submitted", "route", "draft_verified", "opened") if key in ui}
         result = {"target": target, "ui": ui, "retry": False}
         echo_ok = ui.get("result") == "local_echo_confirmed"
         # Only a positive pre-submit abort means nothing was sent. A timeout,
@@ -1556,8 +1752,16 @@ TOOLS = [
             "local_id": {"type": "integer", "minimum": 1, "description": "chat_media/chat_history 返回的 local_id"}}},
     },
     {
+        "name": "wechat_open_chat",
+        "description": ("自动打开或复用一个微信独立聊天窗口。仅在需要单独打开时调用，发送时已内置这一步。"
+                        "会搜索并选择会话，可能改变未读和会话排序。不会输入或发送消息。"),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {"type": "object", "required": ["to"], "properties": {
+            "to": {"type": "string", "description": "唯一的收件人账号、完整备注名、昵称或微信号"}}},
+    },
+    {
         "name": "wechat_send_message",
-        "description": ("给单个联系人或群发送纯文本。默认只核对收件人和目标窗口。发送不操作鼠标，会短暂切换焦点。主窗口不可核对时请双击会话打开独立窗口。确认本地发出记录后会关闭本次使用的独立窗口，如有用户操作则保留。"
+        "description": ("给单个联系人或群发送纯文本。默认只核对收件人和目标窗口。发送不移动系统鼠标，会短暂切换焦点。auto_open_available 表示实发会自动开窗并复核，无需手动双击。确认本地发出记录后会关闭本次使用的独立窗口，如有用户操作则保留。"
                         "只有用户明确确认了收件人和全文才可传 dry_run=false。"
                         "同名或冲突会中止。sent=null 代表结果未知，须先核实，禁止自动重发。"
                         "本地回显和落库均不代表对方已读。"),
@@ -1645,7 +1849,7 @@ for _tool in TOOLS:
         elif _spec["type"] == "string":
             _spec.setdefault("minLength", 1)
             _spec.setdefault("maxLength", SEND_MAX_LEN if _key == "text" else 512)
-    if _tool["name"] not in ("wechat_send_message", "wechat_read_screen"):
+    if _tool["name"] not in ("wechat_send_message", "wechat_open_chat", "wechat_read_screen"):
         _tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
 
 SCREEN_HINTS = {
@@ -1678,7 +1882,7 @@ def wechat_status():
     if SCREEN_ONLY:
         return status
     if state == "window_capture_blocked" and st.get("keyboard_send"):
-        status["hint"] = "主窗口无法读屏。发送可双击会话打开独立窗口，再对该收件人做预检。"
+        status["hint"] = "主窗口无法读屏。可预检指定收件人的自动开窗条件，或用 wechat_open_chat 只打开独立窗口。"
     sync_age = None
     try:
         u = os.path.join(PLAIN_DIR, ".updated")
@@ -1761,8 +1965,15 @@ def call_tool(name, args):
             _maybe_wecom_sync()
             with closing(WeComStore()) as store:
                 return getattr(store, name[6:])(**args)
+        if name == "wechat_open_chat":
+            from full_mode import ui_lock
+            with ui_lock():
+                if _send_busy():
+                    return {"error": "wechat_ui_busy", "sent": False}
+                _maybe_sync(window_only=True)
+                return wechat_open_chat(**args)
         if name != "wechat_send_message" or not args.get("dry_run", True):
-            _maybe_sync()
+            _maybe_sync(db_only=name not in ("chat_media", "get_media"))
         with closing(Store()) as store:
             if name == "wechat_send_message":
                 if args.get("dry_run", True):
@@ -1830,7 +2041,10 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--screen-only", action="store_true", help="只检查微信状态并读取当前可见会话")
     group.add_argument("--full", action="store_true", help="微信界面历史、确认发送与已有可读快照")
+    group.add_argument("--window-order", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.window_order:
+        return _window_order_main()
     SCREEN_ONLY = options.screen_only
     if options.full:
         from full_mode import TOOLS as portable_tools

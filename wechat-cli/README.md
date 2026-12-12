@@ -1,6 +1,6 @@
 # 微信 4.x 窗口工具
 
-`src/wx4x/main.swift` 是 macOS 上的 Swift 命令行程序，沿用 [OliviaY1/wechat-mcp-server](https://github.com/OliviaY1/wechat-mcp-server) 的本机交互思路。主窗口阅读使用截图和 Vision OCR。独立聊天窗口发送使用 macOS 辅助功能和进程定向按键，无需移动或点击鼠标。
+`src/wx4x/main.swift` 是 macOS 上的 Swift 命令行程序，沿用 [OliviaY1/wechat-mcp-server](https://github.com/OliviaY1/wechat-mcp-server) 的本机交互思路。主窗口阅读使用截图和 Vision OCR。开窗使用微信菜单及定向到窗口编号的应用内双击。编辑器使用 macOS 辅助功能和进程定向按键，系统鼠标指针位置不变。
 
 ## 编译和检查
 
@@ -14,14 +14,17 @@ work/wechat-cli4x status
 
 分发版位于 `bin/wechat-cli4x`，支持 macOS 13 及以上的 Apple Silicon 和 Intel。窗口只读模式只调用 `status` 和不带会话参数的 `read`。其他读屏命令包括 `chats`、`read --chat <完整标题> --limit N` 和 `calibrate`。校准输出可能包含可见的聊天内容，请留在本机。
 
-## 无鼠标发送预检
+## 自动开窗与发送预检
 
-在微信左侧双击文件传输助手，保留独立聊天窗口。下面的命令只检查窗口，不切换焦点、写入草稿或发出消息。
+原版 MCP 支持 `wechat_open_chat`，只打开或复用一个独立窗口。它只接受 `to`。选中聊天可能影响未读状态和列表排序。以下预检命令仅检查能力和已有窗口，不切换焦点、写入草稿或发出消息。
 
 ```bash
 printf '%s\n' '{"chat":"文件传输助手","text":"发送预检","dry_run":true}' | bin/wechat-cli4x send-request
 ```
 
+- `auto_open_available` 表示预检通过了自动开窗的前置检查，只有返回 `target_verified=true` 才表示窗口已核实。实发自动执行开窗步骤。
+- `open-chat` 不接受消息正文。已安装的 `bin/wechat-cli4x` 通过标准输入向同一仓库的 `server.py --window-order` 核对账号和会话排序，不传递消息。需使用原版的 `plain/session.db`、联系人库和同步配置。开窗时只按需刷新这两个文件，无法确认唯一账号或最新排序时停止。请随仓库一起升级。
+- Mac 微信 4.2.x 搜索框打开时会短暂占用前台。搜索标题以 Unicode 交给微信，使用剪贴板验证后恢复原内容。会话顺序确认和窗口双击在归还焦点后执行。每次选择都绑定原始进程和窗口，搜索框不按回车。切换窗口、列表插队、同名标题或草稿等情况会使自动流程中止。
 - `status` 的 `state` 反映主窗口读屏状态。`keyboard_send` 表示进程具备辅助功能权限。是否找到目标以单次预检为准。
 - `send-request` 通过标准输入接收 JSON。缺少明确的布尔值 `false` 时只预检。旧客户端的 `send` 命令也使用同一套窗口核对和按键逻辑。新客户端应使用标准输入，避免正文出现在进程参数中。
 - 实际发送请从 MCP 发起，先向机主确认收件人和全文。`--full` 使用 `portable` 命令并在 Mac 上额外确认。请保持回车发送设置，检查是否已有草稿或附件。

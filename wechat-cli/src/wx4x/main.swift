@@ -94,6 +94,8 @@ func captureError(_ win: Win) -> String {
 }
 
 func screenshot(_ win: Win) -> CGImage? {
+    // Don't launch a screen capture or OCR for a non-shareable WeChat window.
+    guard !win.sharingDisabled, CGPreflightScreenCaptureAccess() else { return nil }
     // A failed or concurrent capture must never return another chat's screenshot.
     let fm = FileManager.default
     let dir = fm.temporaryDirectory.appendingPathComponent("wechat4x-" + UUID().uuidString)
@@ -145,10 +147,15 @@ func screenPoint(_ win: Win, nx: Double, nyTop: Double) -> CGPoint {
 final class Clip {
     private let pb = NSPasteboard.general
     private var saved: [NSPasteboardItem] = []
-    func save() {
-        saved = (pb.pasteboardItems ?? []).map { item in
+    func save() throws {
+        let items = pb.pasteboardItems ?? []
+        guard !items.isEmpty || (pb.types ?? []).isEmpty else { throw UIProblem("clipboard_unavailable") }
+        saved = try items.map { item in
             let ni = NSPasteboardItem()
-            for t in item.types { if let d = item.data(forType: t) { ni.setData(d, forType: t) } }
+            for t in item.types {
+                guard let data = item.data(forType: t), ni.setData(data, forType:t)
+                else { throw UIProblem("clipboard_unavailable") }
+            }
             return ni
         }
     }
@@ -503,6 +510,375 @@ func exactWindowTitle(_ value: String, _ target: String) -> Bool {
         && value.precomposedStringWithCanonicalMapping == target.precomposedStringWithCanonicalMapping
 }
 
+// MARK: - Open an independent chat, without moving or owning the system pointer.
+// This path only knows a contact title. It never receives the message body.
+struct ChatSurface: Equatable {
+    let id: CGWindowID
+    let frame: CGRect
+    let layer: Int
+    let title: String
+
+    static func windows(_ app: NSRunningApplication) throws -> [ChatSurface] {
+        guard !app.isTerminated,
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String:Any]]
+        else { throw UIProblem("window_changed") }
+        return rows.compactMap { row in
+            guard row[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
+                  let id = row[kCGWindowNumber as String] as? CGWindowID,
+                  let layer = row[kCGWindowLayer as String] as? Int,
+                  let b = row[kCGWindowBounds as String] as? [String:CGFloat],
+                  let x = b["X"], let y = b["Y"], let w = b["Width"], let h = b["Height"],
+                  w > 30, h > 20, (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            return ChatSurface(id: id, frame: CGRect(x:x, y:y, width:w, height:h), layer: layer,
+                               title: row[kCGWindowName as String] as? String ?? "")
+        }
+    }
+
+    // The opener supplies only the search result and current conversation hit regions. Coordinates
+    // are in the named window's client area, never absolute desktop positions.
+    func select(_ app: NSRunningApplication, count: Int, point: CGPoint, input: [UInt32],
+                front: NSRunningApplication) throws {
+        guard [1,2].contains(count), (layer == 0 || (layer == 3 && count == 1)),
+              CGRect(origin: .zero, size: frame.size).insetBy(dx: 10, dy: 10).contains(point)
+        else { throw UIProblem("search_layout_unknown") }
+        let location = NSPoint(x: point.x, y: CGFloat(CGDisplayPixelsHigh(CGMainDisplayID())) - point.y)
+        let events: [CGEvent] = try [NSEvent.EventType.leftMouseDown, .leftMouseUp].map { kind in
+            guard let native = NSEvent.mouseEvent(with: kind, location: location, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(id),
+                        context: nil, eventNumber: count, clickCount: count, pressure: kind == .leftMouseDown ? 1 : 0),
+                  native.windowNumber == Int(id), let event = native.cgEvent, event.location == point
+            else { throw UIProblem("event_unavailable") }
+            return event
+        }
+        guard !front.isTerminated, NSWorkspace.shared.frontmostApplication == front,
+              (layer == 0 || (front == app && app.isActive)),
+              hardwareInput() == input, try Self.windows(app).contains(self)
+        else { throw UIProblem("window_changed") }
+        events[0].postToPid(app.processIdentifier)
+        wait(23)
+        events[1].postToPid(app.processIdentifier)
+        wait(30)
+        guard hardwareInput() == input, NSWorkspace.shared.frontmostApplication == front
+        else { throw UIProblem("user_input_detected") }
+    }
+}
+
+// Use the same resolver for new MCP servers and already-running 3.3.x clients.
+// The helper sees only a title, an opaque account binding and row metadata.
+struct OrderCheck {
+    let server: URL
+    let title: String
+    let plan: Reply
+
+    static func request(_ script: URL, _ object: Reply) throws -> Reply {
+        let task = Process(), writer = Pipe(), reader = Pipe()
+        defer {
+            try? writer.fileHandleForWriting.close()
+            try? reader.fileHandleForReading.close()
+        }
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        task.arguments = ["-IB", script.path, "--window-order"]
+        task.standardInput = writer
+        task.standardOutput = reader
+        task.standardError = FileHandle.nullDevice
+        let input = try JSONSerialization.data(withJSONObject: object)
+        guard input.count <= 4096 else { throw UIProblem("auto_open_ambiguous") }
+        do {
+            try task.run()
+            try writer.fileHandleForWriting.write(contentsOf: input)
+            try writer.fileHandleForWriting.close()
+        } catch { throw UIProblem("selection_not_verified") }
+        let deadline = Date(timeIntervalSinceNow: 17)
+        while task.isRunning && Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.035))
+        }
+        if task.isRunning { task.terminate(); throw UIProblem("selection_not_verified") }
+        guard task.terminationStatus == 0, let data = try reader.fileHandleForReading.read(upToCount: 4096),
+              let reply = try? JSONSerialization.jsonObject(with: data) as? Reply
+        else { throw UIProblem("selection_not_verified") }
+        if let code = reply["error"] as? String {
+            throw UIProblem(["auto_open_ambiguous","existing_draft"].contains(code) ? code : "selection_not_verified")
+        }
+        return reply
+    }
+
+    init(_ title: String) throws {
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+              executable.lastPathComponent == "wechat-cli4x",
+              executable.deletingLastPathComponent().lastPathComponent == "bin" else { throw UIProblem("open_detached_chat") }
+        let root = executable.deletingLastPathComponent().deletingLastPathComponent()
+        let script = root.appendingPathComponent("server.py")
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: root.appendingPathComponent("plain/session.db").path),
+              script.resolvingSymlinksInPath() == script,
+              [root, script, executable].allSatisfy({ url in
+                  guard let a = try? manager.attributesOfItem(atPath: url.path),
+                        let mode = a[.posixPermissions] as? NSNumber, let uid = a[.ownerAccountID] as? NSNumber
+                  else { return false }
+                  return uid.uint32Value == getuid() && mode.intValue & 0o022 == 0
+              }) else { throw UIProblem("open_detached_chat") }
+        server = script
+        self.title = title
+        plan = try Self.request(script, ["phase":"plan", "title":title])
+        guard plan["ready"] as? Bool == true, (plan["token"] as? String)?.count == 64 else {
+            throw UIProblem("selection_not_verified")
+        }
+    }
+
+    func verify(_ selected: Int) throws {
+        var request = plan
+        request["phase"] = "selected"
+        request["selected_ms"] = selected
+        request["title"] = title
+        let result = try Self.request(server, request)
+        guard result["selected"] as? Bool == true, let token = result["token"] as? String,
+              token == plan["token"] as? String else { throw UIProblem("selection_not_verified") }
+    }
+}
+
+struct ChatOpener {
+    let app: NSRunningApplication
+    let owner: AXUIElement
+    let main: AXUIElement
+    let surface: ChatSurface
+    let search: AXUIElement
+    let order: OrderCheck
+
+    init(_ app: NSRunningApplication, _ title: String, token: String?) throws {
+        guard exactWindowTitle(title, title), !["设置","搜索","聊天记录","通讯录","朋友圈","收藏","文件","视频通话"].contains(title),
+              !app.isHidden, let url = app.bundleURL,
+              let version = Bundle(url: url)?.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
+              version.hasPrefix("4.2.") else { throw UIProblem("open_detached_chat") }
+        let owner = AXUIElementCreateApplication(app.processIdentifier)
+        let mainNames = ["微信","微信 (WeChat)","WeChat","Weixin"]
+        let all = axValue(owner,"AXWindows") as? [AXUIElement] ?? []
+        let matches = all.filter { mainNames.contains(axText($0,"AXTitle")) }
+        guard matches.count == 1, let main = matches.first,
+              axValue(main,"AXMinimized") as? Bool == false,
+              axValue(main,"AXFullScreen") as? Bool != true,
+              axValue(main,"AXModal") as? Bool != true,
+              (axValue(main,"AXSheets") as? [AXUIElement] ?? []).isEmpty,
+              all.allSatisfy({ axText($0,"AXSubrole") == "AXStandardWindow" })
+        else { throw UIProblem("main_window_busy") }
+        let surfaces = try ChatSurface.windows(app)
+        let primary = surfaces.filter { $0.layer == 0 && $0.title == axText(main,"AXTitle") }
+        guard primary.count == 1, let surface = primary.first,
+              surface.frame.width >= 680, surface.frame.height >= 440,
+              !surfaces.contains(where: { $0.layer == 3 || $0.layer == 21 }),
+              let bar = axValue(owner, "AXMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID()
+        else { throw UIProblem("main_window_busy") }
+        let items = axValue(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []
+        let commands = items.filter { ["编辑","Edit"].contains(axText($0,"AXTitle")) }
+            .flatMap { axValue($0,"AXChildren") as? [AXUIElement] ?? [] }
+            .flatMap { axValue($0,"AXChildren") as? [AXUIElement] ?? [] }
+            .filter { ["搜索","Search"].contains(axText($0,"AXTitle")) &&
+                        axText($0,"AXMenuItemCmdChar").uppercased() == "F" }
+        guard commands.count == 1, let search = commands.first, axValue(search,"AXEnabled") as? Bool == true
+        else { throw UIProblem("search_unavailable") }
+        self.app = app
+        self.owner = owner
+        self.main = main
+        self.search = search
+        self.surface = surface
+        self.order = try OrderCheck(title)
+        if let expected = token, self.order.plan["token"] as? String != expected {
+            throw UIProblem("auto_open_ambiguous")
+        }
+    }
+
+    func checkMain(_ input: [UInt32], front: NSRunningApplication? = nil) throws {
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+        let expected = front ?? app
+        guard !app.isTerminated, !expected.isTerminated,
+              NSWorkspace.shared.frontmostApplication == expected, app.isActive == (expected == app),
+              let focus = axValue(owner,"AXFocusedWindow"), CFEqual(focus, main),
+              let primary = axValue(owner,"AXMainWindow"), CFEqual(primary, main),
+              axText(main, "AXTitle") == surface.title,
+              (axValue(main,"AXSheets") as? [AXUIElement] ?? []).isEmpty,
+              try ChatSurface.windows(app).contains(surface)
+        else { throw UIProblem("window_changed") }
+    }
+
+    func activateMain(_ input: [UInt32]) throws {
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+        if !app.isActive {
+            if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to:app) }
+            _ = app.activate(options: [])
+            let until = Date(timeIntervalSinceNow: 0.9)
+            while !app.isActive && Date() < until {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.016))
+            }
+        }
+        if let focus = axValue(owner, "AXFocusedWindow"), !CFEqual(focus, main) {
+            guard hardwareInput() == input, app.isActive,
+                  AXUIElementPerformAction(main, "AXRaise" as CFString) == .success
+            else { throw UIProblem("main_window_busy") }
+            wait(160)
+        }
+        try checkMain(input)
+        guard let wins = axValue(owner, "AXWindows") as? [AXUIElement],
+              wins.allSatisfy({ axText($0,"AXSubrole") == "AXStandardWindow" }),
+              !(try ChatSurface.windows(app)).contains(where: { $0.layer == 3 || $0.layer == 21 })
+        else { throw UIProblem("main_window_busy") }
+    }
+
+    // On Mac WeChat 4.2 Find creates a separate, untitled AXDialog on layer 3.
+    // Its height changes when results arrive. Reject any other panel or layout.
+    func panel(_ input: [UInt32], _ original: ChatSurface? = nil) throws -> ChatSurface {
+        try checkMain(input)
+        let dialogs = (axValue(owner,"AXWindows") as? [AXUIElement] ?? []).filter {
+            axText($0,"AXSubrole") != "AXStandardWindow"
+        }
+        let windows = try ChatSurface.windows(app)
+        let panels = windows.filter { $0.layer == 3 }
+        guard dialogs.count == 1, let dialog = dialogs.first, axText(dialog,"AXSubrole") == "AXDialog",
+              axText(dialog,"AXTitle").isEmpty, !windows.contains(where: { $0.layer == 21 }),
+              panels.count == 1, let panel = panels.first, panel.title.isEmpty,
+              abs(panel.frame.minX - surface.frame.minX - 48) <= 6,
+              abs(panel.frame.minY - surface.frame.minY - 35) <= 6,
+              (245...530).contains(panel.frame.width), panel.frame.height > 100,
+              panel.frame.maxX < surface.frame.maxX - 250
+        else { throw UIProblem("search_layout_unknown") }
+        if let old = original {
+            guard old.id == panel.id, old.frame.origin == panel.frame.origin,
+                  old.frame.width == panel.frame.width else { throw UIProblem("window_changed") }
+        }
+        return panel
+    }
+
+    // The title goes to the verified Find panel as Unicode. The pasteboard is only
+    // borrowed to check the selected query, and restored before choosing a result.
+    func query(_ input: [UInt32], initial: ChatSurface) throws {
+        let board = NSPasteboard.general
+        let clip = Clip()
+        let saved = board.changeCount
+        try clip.save()
+        let units = Array(order.title.utf16)
+        guard !units.isEmpty, units.count <= 256, !order.title.contains("\n") else {
+            throw UIProblem("auto_open_ambiguous")
+        }
+        let events: [CGEvent] = try [true,false].map { down in
+            guard let event = CGEvent(keyboardEventSource:nil, virtualKey:0, keyDown:down)
+            else { throw UIProblem("event_unavailable") }
+            event.flags = []
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            return event
+        }
+        func ensureQuery() throws {
+            _ = try panel(input,initial)
+            guard board.changeCount == saved else { throw UIProblem("clipboard_changed") }
+        }
+        try ensureQuery()
+        for event in events { event.postToPid(app.processIdentifier) }
+        wait(38)
+        try ensureQuery()
+        try processKey(app,0,.maskCommand)
+        wait(32)
+        try ensureQuery()
+        try processKey(app,8,.maskCommand)
+        for _ in 0..<24 {
+            wait(12)
+            if board.changeCount != saved && board.string(forType:.string) != nil { break }
+        }
+        let copy = board.changeCount
+        guard copy != saved, board.string(forType:.string) == order.title, board.changeCount == copy
+        else { throw UIProblem("query_not_verified") }
+        defer { if board.changeCount == copy { clip.restore() } }
+        _ = try panel(input,initial)
+        try processKey(app,124)
+    }
+
+    func find(_ input: [UInt32]) throws -> (ChatSurface, Int) {
+        try checkMain(input)
+        guard AXUIElementPerformAction(search,"AXPress" as CFString) == .success
+        else { throw UIProblem("search_unavailable") }
+        let deadline = Date(timeIntervalSinceNow: 1.2)
+        var presented: ChatSurface?
+        repeat {
+            wait(22)
+            guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+            presented = try? panel(input)
+        } while presented == nil && Date() < deadline
+        guard let initial = presented else { throw UIProblem("search_layout_unknown") }
+        // Escape is scoped to the exact search popup this call just created.
+        defer {
+            if (try? panel(input,initial)) != nil { try? processKey(app,53) }
+        }
+        wait(25)
+        try query(input,initial:initial)
+        // Wait for the result panel, not the initial recent-search menu. A changing
+        // panel can never authorize the next step. Do not use Return in Find.
+        var results = try panel(input,initial)
+        var stable = 0
+        for _ in 0..<22 {
+            wait(45)
+            let current = try panel(input,initial)
+            stable = current == results ? stable + 1 : 0
+            results = current
+            if stable >= 4 && results.frame.height != initial.frame.height { break }
+        }
+        guard stable >= 4, results.frame.height != initial.frame.height,
+              try panel(input,initial) == results else { throw UIProblem("query_not_verified") }
+        let selected = Int(Date().timeIntervalSince1970 * 1000)
+        // This chooses only a candidate, never a recipient for submission.
+        try results.select(app,count:1,point:CGPoint(x:106,y:61),input:input,front:app)
+        for _ in 0..<15 {
+            wait(25)
+            try checkMain(input)
+            if !(try ChatSurface.windows(app)).contains(where: { $0.layer == 3 || $0.layer == 21 }) {
+                return (results,selected)
+            }
+        }
+        throw UIProblem("selection_not_verified")
+    }
+
+    func open(_ input: [UInt32], previous: NSRunningApplication?) throws -> ChatWindow {
+        guard let previous = previous, !previous.isTerminated else { throw UIProblem("window_changed") }
+        let oldIDs = Set(try ChatSurface.windows(app).map(\.id))
+        try activateMain(input)
+        let (panel,selected) = try find(input)
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+        // Give back the desktop while the original bridge checks its live local session index.
+        restoreFront(previous,from:app)
+        try order.verify(selected)
+        guard hardwareInput() == input,
+              let current = NSWorkspace.shared.frontmostApplication,
+              current == previous else { throw UIProblem("user_input_detected") }
+        let fresh = try ChatSurface.windows(app)
+        guard fresh.contains(surface), Set(fresh.filter { $0.layer == 0 }.map(\.id)).isSubset(of:oldIDs)
+        else { throw UIProblem("window_changed") }
+        // The second phase targets the already identified main window in the
+        // background. It never needs a global mouse event or an app activation.
+        try checkMain(input,front:previous)
+        guard !fresh.contains(where: { $0.layer == 3 || $0.layer == 21 }),
+              try ChatWindow.locate(app,title:order.title) == nil else { throw UIProblem("window_changed") }
+        let point = CGPoint(x: panel.frame.minX - surface.frame.minX + 147,
+                            y: panel.frame.minY - surface.frame.minY + 46)
+        try surface.select(app,count:1,point:point,input:input,front:previous)
+        try checkMain(input,front:previous)
+        let between = try ChatSurface.windows(app)
+        guard !between.contains(where: { $0.layer == 3 || $0.layer == 21 ||
+                                      ($0.layer == 0 && !oldIDs.contains($0.id)) })
+        else { throw UIProblem("window_changed") }
+        try surface.select(app,count:2,point:point,input:input,front:previous)
+        let deadline = Date(timeIntervalSinceNow: 1.8)
+        repeat {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow:0.065))
+            guard hardwareInput() == input, NSWorkspace.shared.frontmostApplication == previous
+            else { throw UIProblem("user_input_detected") }
+            let ids = Set(try ChatSurface.windows(app).filter { $0.layer == 0 }.map(\.id)).subtracting(oldIDs)
+            if ids.count == 1, let chat = try? ChatWindow.locate(app,title:order.title),
+               ids.contains(chat.id), !CFEqual(chat.window,main) {
+                try chat.verifyIdentity(input,front:previous)
+                return chat
+            }
+        } while Date() < deadline
+        throw UIProblem("window_not_verified")
+    }
+}
+
+
 struct ChatWindow {
     let app: NSRunningApplication
     let owner: AXUIElement
@@ -536,8 +912,9 @@ struct ChatWindow {
         }
     }
 
-    func verify(_ input: [UInt32]) throws {
-        guard app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+    func verifyIdentity(_ input: [UInt32], front: NSRunningApplication) throws {
+        guard !app.isTerminated, !front.isTerminated, NSWorkspace.shared.frontmostApplication == front,
+              app.isActive == (front == app),
               let focused = axValue(owner, "AXFocusedWindow"), CFEqual(focused, window),
               let main = axValue(owner, "AXMainWindow"), CFEqual(main, window),
               exactWindowTitle(axText(window, "AXTitle"), title),
@@ -545,6 +922,12 @@ struct ChatWindow {
               (axValue(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty
         else { throw UIProblem("window_changed") }
         guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+    }
+
+    // Background identity is enough to confirm an opening. Keys require actual foreground focus.
+    func verify(_ input: [UInt32]) throws {
+        guard app.isActive else { throw UIProblem("wechat_not_frontmost") }
+        try verifyIdentity(input,front:app)
     }
 
     // Only the intended process receives the keystroke. Never post global input.
@@ -588,7 +971,8 @@ func processKey(_ app: NSRunningApplication, _ code: CGKeyCode, _ flags: CGEvent
 
 func restoreFront(_ previous: NSRunningApplication?, from app: NSRunningApplication) {
     // Respect an intentional switch to another application.
-    if let previous = previous, !previous.isTerminated, previous != app, app.isActive {
+    if let previous = previous, !previous.isTerminated, previous != app, app.isActive,
+       NSWorkspace.shared.frontmostApplication == app {
         if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: previous) }
         _ = previous.activate(options: [])
     }
@@ -604,7 +988,7 @@ func idleInput() throws -> [UInt32] {
     let deadline = Date(timeIntervalSinceNow: 4)
     repeat {
         let idle = physicalActions.allSatisfy {
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > 0.45
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > 0.75
         }
         let held = CGEventSource.flagsState(.hidSystemState).intersection([.maskShift,.maskControl,.maskAlternate,.maskCommand])
         let dragging = [CGMouseButton.left, .right, .center].contains {
@@ -739,6 +1123,7 @@ final class PendingClose {
 
 func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: PendingClose?) throws -> Reply {
     let app = target.app
+    guard hardwareInput() == input, !app.isTerminated else { throw UIProblem("user_input_detected") }
     let prior = app.isActive ? axValue(target.owner, "AXFocusedWindow") : nil
     defer {
         // If another WeChat window was originally active, put it back now,
@@ -751,6 +1136,7 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
         }
     }
     if !app.isActive {
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
         if #available(macOS 14.0, *) { NSApplication.shared.yieldActivation(to: app) }
         _ = app.activate(options: [])
         let deadline = Date(timeIntervalSinceNow: 1.0)
@@ -759,7 +1145,7 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
         }
     }
     guard app.isActive, hardwareInput() == input else { throw UIProblem("wechat_not_frontmost") }
-    if let current = axValue(target.owner, "AXFocusedWindow"), !CFEqual(current, target.window) {
+    func focusEditor() throws {
         guard let bar = axValue(target.owner, "AXMenuBar") else { throw UIProblem("window_not_verified") }
         var entries: [AXUIElement] = []
         for item in axValue(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []
@@ -774,9 +1160,21 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
               AXUIElementPerformAction(entries[0], "AXPress" as CFString) == .success
         else { throw UIProblem("window_not_verified") }
     }
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.20))
-    try target.verify(input)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow:0.07))
     let actions = try target.editorActions()
+    // A window created in the background may initially have no insertion point.
+    if let current = axValue(target.owner,"AXFocusedWindow"), !CFEqual(current,target.window) {
+        try focusEditor()
+    } else if try !enabled(actions,"A") {
+        try focusEditor()
+    }
+    let deadline = Date(timeIntervalSinceNow:0.75)
+    repeat {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow:0.04))
+        guard hardwareInput() == input else { throw UIProblem("user_input_detected") }
+        if (try? target.verify(input)) != nil, try enabled(actions,"A") { break }
+    } while Date() < deadline
+    try target.verify(input)
     guard try enabled(actions, "A") else { throw UIProblem("editor_unavailable") }
     try target.key(0, input, .maskCommand)  // select all, no deletion
     wait(120)
@@ -787,7 +1185,7 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
     let board = NSPasteboard.general
     let originalVersion = board.changeCount
     let clip = Clip()
-    clip.save()
+    try clip.save()
     try target.verify(input)
     guard board.changeCount == originalVersion else { throw UIProblem("clipboard_changed") }
     clip.set(text)
@@ -826,9 +1224,10 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
             "retry":false, "route":"window_keyboard", "draft_verified":true]
 }
 
-// No send path clicks a point, moves the pointer, or searches an unknown chat.
+// Only the checked opening step may send a window-local selection event.
+// The editor still receives only the verified per-process keystrokes below.
 func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
-                 _ text: String, dry: Bool, confirm: Bool, cleanup: PendingClose? = nil) throws -> Reply {
+                 _ text: String, dry: Bool, confirm: Bool, cleanup: PendingClose? = nil, token: String? = nil) throws -> Reply {
     guard !strictText(chat).isEmpty, !strictText(text).isEmpty, text.count <= 4000,
           !text.contains("\0") else { throw UIProblem("invalid_send_request") }
     var previous = NSWorkspace.shared.frontmostApplication
@@ -849,6 +1248,35 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
         }
         if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
         return try keyboardSend(target, text: text, input: prepareFocus(), cleanup: cleanup)
+    }
+    // A snapshot-only portable client cannot authorize a live session selection.
+    // Preflight probes capabilities without activating WeChat or changing the clipboard.
+    if !confirm {
+        do {
+            let opener = try ChatOpener(app,chat,token:token)
+            if dry {
+                return ["state":"auto_open_available", "auto_open":true, "dry_run":true, "sent":false,
+                        "target_verified":false, "draft_checked":false, "route":"window_keyboard",
+                        "detail":"auto_open_available"]
+            }
+            let input = try prepareFocus()
+            let prior = app.isActive ? axValue(opener.owner,"AXFocusedWindow") : nil
+            let target = try opener.open(input,previous:previous)
+            defer {
+                if let prior = prior, CFGetTypeID(prior) == AXUIElementGetTypeID(), app.isActive,
+                   hardwareInput() == input, !CFEqual(prior, target.window),
+                   let current = axValue(target.owner, "AXFocusedWindow"), CFEqual(current, target.window) {
+                    _ = AXUIElementPerformAction(prior as! AXUIElement, "AXRaise" as CFString)
+                }
+            }
+            guard NSWorkspace.shared.frontmostApplication == previous, hardwareInput() == input
+            else { throw UIProblem("user_input_detected") }
+            var reply = try keyboardSend(target,text:text,input:input,cleanup:cleanup)
+            reply["opened"] = true
+            return reply
+        } catch let problem as UIProblem where problem.code == "open_detached_chat" && focusStamp == nil {
+            // Unsupported app or legacy installation. Only the exact visible header can qualify.
+        }
     }
     // Main-window fallback is restricted to the already open, exactly matched chat.
     // It may be unavailable on versions of WeChat which suppress screen sharing.
@@ -876,7 +1304,7 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
     // If focus or OCR fails after paste, leave the draft for inspection. Never select-all/delete it.
     let clip = Clip()
     let originalVersion = NSPasteboard.general.changeCount
-    clip.save()
+    try clip.save()
     guard NSPasteboard.general.changeCount == originalVersion else { throw UIProblem("clipboard_changed") }
     guard input == hardwareInput() else { throw UIProblem("user_input_detected") }
     try requireFront(app, win)
@@ -971,16 +1399,42 @@ func cmdPortable() {
     } catch { out(["error": "invalid_portable_request"]) }
 }
 
+// This command has no message field, no submit point and no post-send cleanup.
+func cmdOpenChat() {
+    do {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard data.count <= 4096, let obj = try? JSONSerialization.jsonObject(with:data) as? Reply,
+              Set(obj.keys).isSubset(of:["chat","target_token"]),
+              obj["target_token"] == nil || obj["target_token"] is String,
+              let title = obj["chat"] as? String, strictText(title) == title, !title.isEmpty
+        else { throw UIProblem("invalid_open_request") }
+        guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
+        if try ChatWindow.locate(app,title:title) != nil {
+            out(["state":"window_ready", "opened":false, "target_verified":true, "sent":false])
+            return
+        }
+        let opener = try ChatOpener(app,title,token:obj["target_token"] as? String)
+        let input = try idleInput()
+        let previous = NSWorkspace.shared.frontmostApplication
+        defer { if hardwareInput() == input { restoreFront(previous,from:app) } }
+        _ = try opener.open(input,previous:previous)
+        out(["state":"window_ready", "opened":true, "target_verified":true, "sent":false])
+    } catch let e as UIProblem {
+        out(["error":e.code, "sent":false])
+    } catch { out(["error":"window_not_verified", "sent":false]) }
+}
+
 // Receive only the confirmed request on stdin. The original CLI entry also uses
 // the guarded path so existing, already-running MCP processes cannot click globally.
 func cmdSendRequest(_ request: Reply, cleanup: PendingClose? = nil) {
     do {
         guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
         guard let win = wechatWindows().first else { throw UIProblem("no_window") }
-        guard let chat = request["chat"] as? String, let text = request["text"] as? String
+        guard let chat = request["chat"] as? String, let text = request["text"] as? String,
+              request["target_token"] == nil || request["target_token"] is String
         else { throw UIProblem("invalid_send_request") }
         var result = try guardedSend(app, win, chat, text, dry: !explicitlyLive(request),
-                                     confirm: false, cleanup: cleanup)
+                                     confirm: false, cleanup: cleanup, token: request["target_token"] as? String)
         if let cleanup = cleanup, result["submitted"] as? Bool == true,
            result["route"] as? String == "window_keyboard" {
             result["window_cleanup"] = cleanup.state
@@ -1004,7 +1458,7 @@ func cmdSendRequest(_ request: Reply, cleanup: PendingClose? = nil) {
 let args = CommandLine.arguments
 guard args.count >= 2 else { log("usage"); exit(1) }
 let cmd = args[1]
-if ["send", "send-request", "send-session", "portable"].contains(cmd) { _ = NSApplication.shared }
+if ["open-chat", "send", "send-request", "send-session", "portable"].contains(cmd) { _ = NSApplication.shared }
 func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]
@@ -1064,6 +1518,8 @@ case "send":
         out(["result": "failed", "detail": "missing --chat or --text"]); break
     }
     cmdSendRequest(["chat":chat, "text":text, "dry_run":args.contains("--dry-run")])
+case "open-chat":
+    cmdOpenChat()
 case "send-session":
     guard let line = readLine(), line.utf8.count <= 65536,
           let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Reply

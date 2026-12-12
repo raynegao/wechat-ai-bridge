@@ -27,21 +27,56 @@ if [ -z "$WXID_DIR" ]; then
   exit 1
 fi
 
-# 1) 拷贝加密库到工作区（含 -wal/-shm；微信保持运行也可，APFS 秒级）
-for sub in message contact session; do
-  if [ -d "$WXID_DIR/db_storage/$sub" ]; then
-    rsync -a --delete "$WXID_DIR/db_storage/$sub/" "$WORK/$sub/"
+# 1) 按需刷新使用独立工作区，和常驻同步互不覆盖。开窗只需会话和联系人。
+MODE="${1:-}"
+DEC="$BRIDGE/decrypted"
+WALMERGE="$BRIDGE/tools/decrypt_wal.py"
+DB_PAIRS="message/message_0 contact/contact session/session"
+TMPSUF="tmp.$$"
+TEMP_SYNC=""
+cleanup_sync() {
+  rm -f "$PLAIN"/*.db."$TMPSUF"
+  if [ -n "$TEMP_SYNC" ]; then
+    rm -rf "$TEMP_SYNC"
   fi
-done
+}
+trap cleanup_sync EXIT
 
-# 2) 提取密钥并解密
-#    - passphrase/密钥已缓存 → 无需微信在线、无需 sudo
-#    - 尚未缓存 → 直接跳过（否则会白跑内存扫描/lldb），等 first-extract.sh 完成初始化
 HAVE_PASS="$HOME/.wcdb-key-tool/wechat-passphrase.json"
 HAVE_KEYS="$BRIDGE/all_keys.json"
-if [ -f "$TOOL" ] && { [ -f "$HAVE_PASS" ] || [ -f "$HAVE_KEYS" ]; }; then
+if [ "$MODE" = "--db-only" ] || [ "$MODE" = "--window-index" ]; then
+  # 已配置的离线刷新。缺少配置或任一输入时不改动旧快照和更新时间。
+  [ -f "$TOOL" ] && [ -f "$HAVE_KEYS" ] || exit 1
+  if [ "$MODE" = "--window-index" ]; then
+    accounts=("$DBROOT"/wxid_*/db_storage/session/session.db)
+    [ "${#accounts[@]}" -eq 1 ] && [ "${accounts[0]}" = "$WXID_DIR/db_storage/session/session.db" ] || exit 1
+  fi
+  umask 077
+  TEMP_SYNC="$(mktemp -d "$PLAIN/.sync.XXXXXXXX")" || exit 1
+  WORK="$TEMP_SYNC/input"
+  DEC="$TEMP_SYNC/output"
+  [ "$MODE" != "--window-index" ] || DB_PAIRS="contact/contact session/session"
+  for pair in $DB_PAIRS; do
+    mkdir -p "$WORK/${pair%/*}" || exit 1
+    src="$WXID_DIR/db_storage/$pair.db"
+    cp -c "$src" "$WORK/$pair.db" 2>/dev/null || cp "$src" "$WORK/$pair.db" || exit 1
+  done
   cd "$BRIDGE" || exit 1
-  "$PYTHON" "$TOOL" extract --decrypt --db-dir "$WORK" --output "$BRIDGE/all_keys.json" >/dev/null 2>&1 || true
+  "$PYTHON" "$TOOL" decrypt --db-dir "$WORK" --keys "$BRIDGE/all_keys.json" --output "$DEC" >/dev/null 2>&1 || exit 1
+  for pair in $DB_PAIRS; do
+    [ -s "$DEC/$pair.db" ] || exit 1
+  done
+else
+  # 2) 常驻任务沿用完整同步。尚未初始化时跳过。
+  for sub in message contact session; do
+    if [ -d "$WXID_DIR/db_storage/$sub" ]; then
+      rsync -a --delete "$WXID_DIR/db_storage/$sub/" "$WORK/$sub/" || exit 1
+    fi
+  done
+  if [ -f "$TOOL" ] && { [ -f "$HAVE_PASS" ] || [ -f "$HAVE_KEYS" ]; }; then
+    cd "$BRIDGE" || exit 1
+    "$PYTHON" "$TOOL" extract --decrypt --db-dir "$WORK" --output "$BRIDGE/all_keys.json" >/dev/null 2>&1 || true
+  fi
 fi
 
 # 3) 明文库刷进 plain/：原子替换。
@@ -49,11 +84,6 @@ fi
 #    最后 mv -f 覆盖目标（同一文件系统内 rename 是原子的）。server.py 的只读连接要么读到旧库、
 #    要么读到新库，不会读到 cp 写到一半或 WAL 合并改到一半的文件（2026-11-30 修复并发读失败）。
 #    临时文件名不以 .db 结尾，不会被末尾 chown 的 *.db 通配误伤。
-DEC="$BRIDGE/decrypted"
-WALMERGE="$BRIDGE/tools/decrypt_wal.py"
-DB_PAIRS="message/message_0 contact/contact session/session"
-TMPSUF="tmp.$$"
-trap 'rm -f "$PLAIN"/*.db."$TMPSUF"' EXIT
 # 上轮被强杀（如 server.py 超时）残留的临时文件，超过 15 分钟的清掉
 find "$PLAIN" -maxdepth 1 -name '*.db.tmp.*' -mmin +15 -delete 2>/dev/null || true
 
@@ -75,7 +105,9 @@ stage_db() {
     local srcwal="$WXID_DIR/db_storage/$rel/${base}.db-wal"
     if [ -f "$srcwal" ]; then
       "$PYTHON" "$WALMERGE" --keys "$BRIDGE/all_keys.json" --db-rel "$rel/${base}.db" \
-        --wal "$srcwal" --plain "$tmp" 2>&1 | sed 's/^/  [wal] /'
+        --wal "$srcwal" --plain "$tmp" 2>&1 | sed 's/^/  [wal] /' || {
+        [ -z "$TEMP_SYNC" ] || { rm -f "$tmp"; return 1; }
+      }
     fi
   fi
   # root 执行时先把临时文件改回 rayne，mv 之后明文库属主始终是 rayne。
@@ -89,6 +121,7 @@ for pair in $DB_PAIRS; do
   stage_db "$pair" 1 && staged=1
 done
 if [ "$staged" = "0" ]; then
+  [ -z "$TEMP_SYNC" ] || exit 1
   echo "[$(date '+%F %T')] 尚无明文库，等待先完成一次性提取（sudo bash $BRIDGE/first-extract.sh）"
   exit 0
 fi
@@ -112,6 +145,7 @@ if [ -f "$MSG_TMP" ]; then
   if check_integrity "$MSG_TMP"; then
     echo "[check] message_0.db integrity ok"
   else
+    [ -z "$TEMP_SYNC" ] || exit 1
     echo "[check] message_0.db 校验失败，重新解密一次"
     rm -f "$MSG_TMP"
     if [ -f "$BRIDGE/all_keys.json" ]; then
@@ -131,29 +165,41 @@ fi
 # contact/session 同样先校验：并发同步共用 decrypted/，可能拷到别的进程正写着的文件
 for base in contact session; do
   tmp="$PLAIN/${base}.db.$TMPSUF"
-  if [ -f "$tmp" ] && [ -f "$PLAIN/${base}.db" ] && ! check_integrity "$tmp"; then
+  if [ -f "$tmp" ] && ! check_integrity "$tmp"; then
     rm -f "$tmp"
     echo "[check] ${base}.db 校验失败，不替换，保留现有库"
   fi
 done
 
+if [ -n "$TEMP_SYNC" ]; then
+  for pair in $DB_PAIRS; do
+    [ -s "$PLAIN/${pair##*/}.db.$TMPSUF" ] || exit 1
+  done
+fi
 # 3.7) 原子替换：校验全部结束后逐个 mv -f
 for pair in $DB_PAIRS; do
   tmp="$PLAIN/${pair##*/}.db.$TMPSUF"
   if [ -f "$tmp" ]; then
-    mv -f "$tmp" "$PLAIN/${pair##*/}.db"
+    mv -f "$tmp" "$PLAIN/${pair##*/}.db" || exit 1
   fi
 done
 
+# 仅更新会话、联系人时不能把消息和媒体也标作最新。
+[ "$MODE" != "--window-index" ] || exit 0
+
 # 3.8) 媒体增量导出：新图片解密到 media/img，文件/视频建链接（已存在自动跳过）
-if [ -f "$BRIDGE/tools/decrypt_media.py" ]; then
-  "$PYTHON" "$BRIDGE/tools/decrypt_media.py" export --out "$BRIDGE/media" 2>/dev/null \
-    | sed 's/^/  [media] /'
+# --db-only 只刷新消息、会话和联系人。常规后台同步仍导出媒体。
+if [ "$MODE" != "--db-only" ] && [ -f "$BRIDGE/tools/decrypt_media.py" ]; then
+  if "$PYTHON" "$BRIDGE/tools/decrypt_media.py" export --out "$BRIDGE/media" 2>/dev/null \
+      | sed 's/^/  [media] /'; then
+    date "+%s" > "$PLAIN/.media-updated"
+  fi
 fi
 
 # 4) 数据新鲜度时间戳（必须在全部 mv 之后写）
 date "+%s" > "$PLAIN/.updated"
 echo "[$(date '+%F %T')] sync done → $PLAIN"
+[ -z "$TEMP_SYNC" ] || exit 0
 
 # root 执行时保持 plain/ 属主为 rayne，避免懒同步（rayne 身份）写不进去
-/usr/sbin/chown rayne:staff "$PLAIN"/.updated "$PLAIN"/*.db "$BRIDGE"/all_keys.json 2>/dev/null || true
+/usr/sbin/chown rayne:staff "$PLAIN"/.updated "$PLAIN"/.media-updated "$PLAIN"/*.db "$BRIDGE"/all_keys.json 2>/dev/null || true

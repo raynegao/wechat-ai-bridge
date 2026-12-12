@@ -1,6 +1,7 @@
-"""Regression tests for the original 15-tool profile. No personal data or WeChat needed."""
+"""Regression tests for the original 16-tool profile. No personal data or WeChat needed."""
 
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -35,6 +36,7 @@ class LocalTests(unittest.TestCase):
         self.lock = root / "send.lock"
         self.params = patch.multiple(server, PLAIN_DIR=str(root), MSG_DB=str(self.msg),
                                      CONTACT_DB=str(self.ct), SEND_LOCK_FILE=str(self.lock),
+                                     SYNC_SCRIPT=str(self.root / "no-real-sync.sh"),
                                      SEND_AUDIT_LOG=str(self.log), WECHAT_CLI=str(home / "unused"))
         self.params.start()
         self.addCleanup(self.params.stop)
@@ -130,7 +132,7 @@ class LocalTests(unittest.TestCase):
         ]:
             with self.subTest(tool=name):
                 results = []
-                for i in range(10):
+                for _ in range(10):
                     page = self.call(name, limit=1, **args)
                     self.assertEqual(page["has_more"], bool(page["next_cursor"]))
                     results.extend((m["ts"], m["id"], m["chat"]) for m in page["messages"])
@@ -196,6 +198,248 @@ class LocalTests(unittest.TestCase):
         self._run_cli.assert_not_called()
         self._submit_once.assert_not_called()
 
+    def test_auto_open_preflight_is_not_window_verification(self):
+        plan = {"state": "auto_open_available", "auto_open": True, "target_verified": False,
+                "sent": False, "dry_run": True}
+        self._run_cli.return_value = plan
+        status = self.call("wechat_send_message", to="b", text="pretend")
+        self.assertEqual(status["state"], "auto_open_available")
+        self.assertTrue(status["auto_open"])
+        self.assertFalse(status["target_verified"])
+        self.assertFalse(status["sent"])
+        self._maybe_sync.assert_not_called()
+        self._submit_once.assert_not_called()
+        self.assertFalse(self.log.exists())
+        for change in ({"target_verified": True}, {"auto_open": 1}, {"sent": None}, {"dry_run": False}):
+            self._run_cli.return_value = {**plan, **change}
+            result = server.call_tool("wechat_send_message", {"to": "b", "text": "pretend"})
+            self.assertIn("error", result)
+            self.assertFalse(result["target_verified"])
+
+    def test_open_only_accepts_one_target_and_never_submits(self):
+        for args in ({"to": ""}, {"to": "Beta", "text": "hi"}, {"to": "Alpha", "dry_run": False}, {}):
+            self.assertIn("error", server.call_tool("wechat_open_chat", args))
+        self._maybe_sync.assert_not_called()
+        self._run_cli.assert_not_called()
+        for opened in (True, False):
+            self._run_cli.return_value = {"state": "window_ready", "opened": opened,
+                                          "sent": False, "target_verified": True}
+            data = self.call("wechat_open_chat", to="Beta")
+            self.assertIs(data["opened"], opened)
+            self.assertIs(data["sent"], False)
+            self.assertIs(data["target_verified"], True)
+            self.assertEqual(self._run_cli.call_args.args[0], ["open-chat"])
+            self.assertEqual(self._run_cli.call_args.kwargs["payload"],
+                             {"chat": "甲乙", "target_token": hashlib.sha256(b"b").hexdigest()})
+            self._maybe_sync.assert_called_with(window_only=True)
+        self._submit_once.assert_not_called()
+        self.assertFalse(self.log.exists())
+        self.assertFalse(server.TOOL_SCHEMAS["wechat_open_chat"]["additionalProperties"])
+        tool = next(t for t in server.TOOLS if t["name"] == "wechat_open_chat")
+        self.assertIs(tool["annotations"]["readOnlyHint"], False)
+
+    def test_new_window_does_not_require_reading_messages_or_exporting_media(self):
+        self.msg.unlink()
+        self._run_cli.return_value = {"state": "window_ready", "opened": True, "sent": False,
+                                      "target_verified": True}
+        result = self.call("wechat_open_chat", to="Beta")
+        self.assertTrue(result["opened"])
+        self.assertFalse(result["sent"])
+        self._maybe_sync.assert_called_once_with(window_only=True)
+        self._submit_once.assert_not_called()
+
+    def test_open_only_rejects_pending_send_collision_and_bad_evidence(self):
+        with self.lock.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(server.call_tool("wechat_open_chat", {"to": "Beta"})["error"], "wechat_ui_busy")
+        self._run_cli.assert_not_called()
+        ready = {"state": "window_ready", "opened": True, "sent": False, "target_verified": True}
+        for change in ({"sent": True}, {"target_verified": None}, {"opened": 1}, {"error": "selection_not_verified"}):
+            self._run_cli.return_value = {**ready, **change}
+            result = server.call_tool("wechat_open_chat", {"to": "Beta"})
+            self.assertIn("error", result)
+            self.assertFalse(result["target_verified"])
+            self.assertFalse(result["retry"])
+        self.execute(self.ct, [("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("other", "甲乙", "Other", "42"))])
+        self._run_cli.reset_mock()
+        self.assertIn("conflicts", server.call_tool("wechat_open_chat", {"to": "b"}))
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def session_index(self):
+        path = self.root / "session.db"
+        self.execute(path, [
+            ("CREATE TABLE SessionTable(username,sort_timestamp,is_hidden,draft)", ()),
+            ("CREATE TABLE SessionDraft(username,draft_data)", ()),
+            ("INSERT INTO SessionTable VALUES('a',90,0,NULL)", ()),
+            ("INSERT INTO SessionTable VALUES('b',60,0,NULL)", ()),
+            ("INSERT INTO SessionTable VALUES('hidden',200,1,NULL)", ()),
+        ])
+        return path
+
+    def test_open_order_is_bound_to_the_same_account_and_current_top_session(self):
+        path = self.session_index()
+        request = {"title": "甲乙", "phase": "plan"}
+        with patch.object(server, "_refresh_database") as refresh, patch.object(server.time, "time", return_value=101):
+            plan = server._window_order(request)
+            self.assertTrue(plan["ready"])
+            self.assertFalse(plan["first"])
+            self.assertNotIn("username", plan)
+            refresh.assert_not_called()
+            selected = {**request, **plan, "phase": "selected", "selected_ms": 100350}
+            for invalid in ({"selected_ms": 0}, {"selected_ms": True}, {"token": "wrong"}, {"title": "甲"}):
+                self.assertIn("error", server._window_order({**selected, **invalid}))
+            refresh.assert_not_called()
+            self.execute(path, [("UPDATE SessionTable SET sort_timestamp=100 WHERE username='b'", ())])
+            self.assertTrue(server._window_order(selected)["selected"])
+            refresh.assert_not_called()
+            for newer in (100, 101):
+                self.execute(path, [("UPDATE SessionTable SET sort_timestamp=? WHERE username='a'", (newer,))])
+                self.assertEqual(server._window_order(selected)["error"], "selection_not_verified")
+            self.execute(path, [("UPDATE SessionTable SET is_hidden=1 WHERE username='b'", ())])
+            self.assertIn("error", server._window_order(selected))
+            self._submit_once.assert_not_called()
+
+    def test_delayed_index_is_rechecked_without_opening_a_second_window(self):
+        path = self.session_index()
+        request = {"title": "甲乙", "phase": "plan"}
+        plan = server._window_order(request)
+        selected = {**request, **plan, "phase": "selected", "selected_ms": 100350}
+        visits = []
+
+        def refresh(timeout, *, window_only):
+            self.assertTrue(window_only)
+            visits.append(timeout)
+            if len(visits) == 2:
+                self.execute(path, [("UPDATE SessionTable SET sort_timestamp=100 WHERE username='b'", ())])
+            return True
+
+        with patch.object(server, "_refresh_database", side_effect=refresh), \
+                patch.object(server.time, "sleep"), patch.object(server.time, "time", return_value=101):
+            self.assertTrue(server._window_order(selected)["selected"])
+            self.assertEqual(len(visits), 2)
+            visits.clear()
+            self.execute(path, [("UPDATE SessionTable SET sort_timestamp=101 WHERE username='a'", ())])
+            self.assertIn("error", server._window_order(selected))
+            self.assertFalse(visits)
+            self.assertIn("error", server._window_order({**selected, "text": "never pass a message"}))
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_session_wait_ends_on_change_and_is_bounded(self):
+        path = self.session_index()
+        revision = server._revision(path)
+        self.assertIsNotNone(revision)
+        with patch.object(server.time, "sleep", side_effect=lambda _: os.utime(path, (100, 100))) as delay:
+            server._wait_for_session(path, revision, server.time.monotonic() + 10)
+            delay.assert_called_once()
+            self.assertLessEqual(delay.call_args.args[0], 0.2)
+        with patch.object(server.time, "sleep") as delay:
+            server._wait_for_session(path, server._revision(path), 0)
+            delay.assert_not_called()
+        self.assertIsNone(server._revision(path.with_suffix(".missing")))
+        self.assertIsNone(server._source_file("session/session.db"))
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_timestamp_change_cannot_authorize_an_old_or_conflicting_row(self):
+        path = self.session_index()
+        plan = server._window_order({"title": "甲乙", "phase": "plan"})
+        selected = {**plan, "title": "甲乙", "phase": "selected", "selected_ms": 100350}
+        with patch.object(server, "_refresh_database", return_value=True) as refresh, \
+                patch.object(server.time, "time", return_value=101), \
+                patch.object(server, "_wait_for_session") as wait:
+            wait.side_effect = lambda *_: os.utime(path, (101, 101))
+            self.assertEqual(server._window_order(selected), {"error": "selection_not_verified"})
+            self.assertEqual(refresh.call_count, 2)
+            wait.assert_called_once()
+            wait.reset_mock()
+            self.execute(path, [("UPDATE SessionTable SET sort_timestamp=101 WHERE username='a'", ())])
+            self.assertIn("error", server._window_order(selected))
+            wait.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_delayed_outgoing_checkpoint_only_rechecks_the_database(self):
+        with patch.object(server, "_source_file", return_value=self.msg), \
+                patch.object(server, "_revision", side_effect=[(1, 1), (1, 2)]), \
+                patch.object(server, "_find_sent", side_effect=[None, None, {"local_id": 25}]), \
+                patch.object(server, "_refresh_database", return_value=True) as refresh:
+            self.assertTrue(server._verify_sent("b", "test", 0, 60)["verified"])
+            self.assertEqual(refresh.call_count, 2)
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_text_sync_does_not_delay_or_suppress_media_sync(self):
+        self.call("list_chats")
+        self._maybe_sync.assert_called_with(db_only=True)
+        self.call("chat_media", chat="Beta")
+        self._maybe_sync.assert_called_with(db_only=False)
+
+    def test_open_rejects_drafts_before_and_after_search(self):
+        path = self.session_index()
+        request = {"title": "甲乙", "phase": "plan"}
+        plan = server._window_order(request)
+        self.execute(path, [("UPDATE SessionTable SET draft='existing draft' WHERE username='b'", ())])
+        self.assertEqual(server._window_order(request), {"error": "existing_draft"})
+        self.execute(path, [("UPDATE SessionTable SET draft=NULL WHERE username='b'", ()),
+                            ("INSERT INTO SessionDraft VALUES('b',?)", (b"other draft",))])
+        selected = {**request, **plan, "phase": "selected", "selected_ms": 100000}
+        self.assertEqual(server._window_order(selected), {"error": "existing_draft"})
+        for value in ("", "甲\n乙", "Beta", "not present", "甲乙 "):
+            self.assertEqual(server._window_order({"phase": "plan", "title": value})["error"], "auto_open_ambiguous")
+
+    def test_stale_session_index_and_contact_replacement_are_rejected(self):
+        path = self.session_index()
+        plan = server._window_order({"title": "甲", "phase": "plan"})
+        selected = {**plan, "title": "甲", "phase": "selected", "selected_ms": 100123}
+        os.utime(path, (100, 100))
+        with patch.object(server.time, "time", return_value=101), \
+                patch.object(server, "_refresh_database", return_value=False) as refresh:
+            self.assertIn("error", server._window_order(selected))
+            refresh.assert_called_once()
+            refresh.return_value = True
+            self.assertIn("error", server._window_order(selected))
+            os.utime(path, (101, 101))
+            self.assertTrue(server._window_order(selected)["selected"])
+            self.assertIn("error", server._window_order({**selected, "stamp": 89}))
+
+            def replace_account(_timeout, *, window_only):
+                self.assertTrue(window_only)
+                self.execute(self.ct, [("UPDATE contact SET username='changed' WHERE username='a'", ())])
+                return True
+
+            refresh.side_effect = replace_account
+            self.assertIn("error", server._window_order(selected))
+
+    def test_auto_open_live_once_keeps_the_existing_receipt_protocol(self):
+        proc = object()
+        self._submit_once.return_value = ({"result": "submitted", "submitted": True, "opened": True,
+                                           "route": "window_keyboard", "draft_verified": True,
+                                           "window_cleanup": "awaiting_receipt"}, proc)
+        with patch.object(server, "_verify_sent", return_value={"verified": True}), \
+                patch.object(server, "_finish_send", return_value="closed") as finish:
+            result = self.call("wechat_send_message", to="Beta", text="example", dry_run=False)
+        self._submit_once.assert_called_once()
+        self._run_cli.assert_not_called()
+        self.assertTrue(result["ui"]["opened"])
+        self.assertEqual(result["window_cleanup"], "closed")
+        self.assertEqual(result["state"], "verified_local")
+        finish.assert_called_once_with(proc, True)
+
+    def test_one_database_only_refresh_never_reposts_message(self):
+        with patch.object(server, "_find_sent", side_effect=[None, {"local_id": 10}]), \
+                patch.object(server, "_refresh_database", return_value=True) as refresh:
+            verified = server._verify_sent("b", "test", 0, 15)
+        self.assertTrue(verified["verified"])
+        refresh.assert_called_once()
+        self._submit_once.assert_not_called()
+        self._run_cli.assert_not_called()
+        with patch.object(server.os.path, "isfile", return_value=True), \
+                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("fake", 2)) as run:
+            self.assertFalse(server._refresh_database(2))
+            self.assertEqual(run.call_args.args[0], ["/bin/bash", server.SYNC_SCRIPT, "--db-only"])
+            self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
     def test_dry_run_default_and_lock_probe(self):
         self.lock.touch()
         self._run_cli.return_value = {"state": "preflight_ready", "dry_run": True, "sent": False,
@@ -209,7 +453,8 @@ class LocalTests(unittest.TestCase):
         self.assertFalse(st["draft_checked"])
         self.assertEqual(st["route"], "window_keyboard")
         self._run_cli.assert_called_once_with(["send-request"], timeout=30,
-                                              payload={"chat": "甲乙", "text": "test", "dry_run": True})
+                                              payload={"chat": "甲乙", "text": "test", "dry_run": True,
+                                                       "target_token": hashlib.sha256(b"b").hexdigest()})
         self._maybe_sync.assert_not_called()
         with self.lock.open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -257,7 +502,8 @@ class LocalTests(unittest.TestCase):
     def test_explicit_aborts_never_wait_resend_or_claim_success(self):
         with patch.object(server, "_verify_sent") as verify:
             for code in ("window_changed", "user_input_detected", "existing_draft", "clipboard_changed",
-                         "draft_not_verified", "window_not_verified", "open_detached_chat"):
+                         "draft_not_verified", "window_not_verified", "open_detached_chat",
+                         "selection_not_verified", "search_layout_unknown", "auto_open_ambiguous"):
                 self._submit_once.reset_mock()
                 self._submit_once.return_value = ({"result": "failed", "error": code, "submitted": False}, None)
                 r = server.call_tool("wechat_send_message", {"to": "Beta", "text": "hi", "dry_run": False})
@@ -265,7 +511,8 @@ class LocalTests(unittest.TestCase):
                 self.assertFalse(r["retry"])
                 self.assertEqual(r["error"], code)
                 self.assertTrue(r["hint"])
-                self._submit_once.assert_called_once_with({"chat": "甲乙", "text": "hi", "dry_run": False})
+                self._submit_once.assert_called_once_with({"chat": "甲乙", "text": "hi", "dry_run": False,
+                                                           "target_token": hashlib.sha256(b"b").hexdigest()})
                 verify.assert_not_called()
         self.assertFalse(server._send_busy())
 
@@ -323,6 +570,7 @@ import json, sys
 from pathlib import Path
 assert sys.argv[1:] == ["send-session"]
 p = json.loads(sys.stdin.buffer.readline())
+assert p.pop("target_token") == "{hashlib.sha256(b"b").hexdigest()}"
 assert p == {{"chat": "甲乙", "text": "a\\nb 😀", "dry_run": False}}
 print(json.dumps({{"result": "submitted", "submitted": True, "route": "window_keyboard",
                   "draft_verified": True, "window_cleanup": "awaiting_receipt"}}), flush=True)
