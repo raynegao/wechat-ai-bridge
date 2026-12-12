@@ -2,14 +2,13 @@
 
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,7 +38,8 @@ case "$1" in
 esac
 """)
         self.cli.chmod(0o700)
-        shutil.copyfile(ROOT / "server.py", self.root / "server.py")
+        for name in ("server.py", "message_query.py", "history_source.py", "full_mode.py"):
+            shutil.copyfile(ROOT / name, self.root / name)
         for script in ("sync.sh", "sync-wecom.sh"):
             (self.root / script).write_text('touch "$HOME/sync-ran"\nexit 1\n')
         self.env = {"HOME": str(self.home), "PATH": os.defpath, "PYTHONUTF8": "1"}
@@ -99,8 +99,8 @@ esac
         db.mkdir()
         for name, sql in [
             ("message_0", "CREATE TABLE Name2Id(user_name, is_session);"),
-            ("contact", "CREATE TABLE contact(username, remark, nick_name, alias);"
-                        "INSERT INTO contact VALUES ('demo', '测试', '', '');"),
+            ("contact", ("CREATE TABLE contact(username, remark, nick_name, alias);"
+                         "INSERT INTO contact VALUES ('demo', '测试', '', '');")),
         ]:
             con = sqlite3.connect(str(db / (name + ".db")))
             con.executescript(sql)
@@ -121,7 +121,7 @@ echo '{"error":"window_capture_blocked"}'
     def test_installer_rejects_conflicting_or_misspelled_options(self):
         for flags in (["--screen-only", "--with-key-extract"], ["--screen-onl"]):
             res = subprocess.run(["bash", str(ROOT / "install.sh"), *flags],
-                                 cwd=self.home, env=self.env, capture_output=True, timeout=5)
+                                 cwd=self.home, env=self.env, capture_output=True, timeout=5, check=False)
             self.assertEqual(res.returncode, 2)
             self.assertFalse((self.home / "Library").exists())
 

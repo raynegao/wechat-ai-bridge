@@ -1,24 +1,46 @@
 """Read an explicitly selected, static WeChat 4.x SQLite snapshot. No discovery or sync."""
 
-from contextlib import ExitStack, closing
 import ctypes
-from functools import lru_cache
+import ctypes.util
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from contextlib import ExitStack, closing
+from functools import lru_cache
+from pathlib import Path
+
+from message_query import Source, cursor_for, fetch_rows, newest, parse_cursor
+
+try:
+    import zstandard
+except ImportError:
+    zstandard = None
+
+
+MAX_FRAME = 8 << 20
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+@lru_cache(maxsize=1)
+def _decoder():
+    # The stdio server processes one request at a time.
+    return zstandard.ZstdDecompressor(max_window_size=MAX_FRAME)
 
 
 @lru_cache(maxsize=1)
 def _zstd():
     # The Codex process often has a minimal PATH and no Python zstandard module.
     # An existing Homebrew libzstd works in-process on either Mac architecture.
-    for prefix in ("/opt/homebrew", "/usr/local"):
+    paths = [root + "/opt/zstd/lib/libzstd.1.dylib" for root in ("/opt/homebrew", "/usr/local")]
+    system = ctypes.util.find_library("zstd")
+    if system:
+        paths.append(system)
+    for path in paths:
         try:
-            lib = ctypes.CDLL(prefix + "/opt/zstd/lib/libzstd.1.dylib")
+            lib = ctypes.CDLL(path)
             ptr, size = ctypes.c_void_p, ctypes.c_size_t
             lib.ZSTD_getFrameContentSize.argtypes = [ptr, size]
             lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
@@ -32,39 +54,42 @@ def _zstd():
 
 
 def decode_frame(data):
-    frame = data[data.index(b"\x28\xb5\x2f\xfd"):]
+    offset = data.find(ZSTD_MAGIC)
+    if offset < 0:
+        return None
+    frame = data[offset:]
+    if zstandard is not None:
+        try:
+            if zstandard.frame_content_size(frame) > MAX_FRAME:
+                return None
+            out = _decoder().decompress(frame, max_output_size=MAX_FRAME)
+            return out.decode("utf8", "replace")
+        except (ValueError, zstandard.ZstdError):
+            return None
     lib = _zstd()
     if lib is None:
-        budget = 8 << 20
         try:
-            from compression.zstd import ZstdDecompressor
+            from compression.zstd import ZstdDecompressor, ZstdError
         except ImportError:
-            try:
-                import zstandard
-            except ImportError:
-                return None
-            try:
-                with zstandard.ZstdDecompressor().stream_reader(frame) as reader:
-                    out = reader.read(budget + 1)
-            except (ValueError, zstandard.ZstdError):
-                return None
-        else:
-            try:
-                decoder = ZstdDecompressor()
-                out = decoder.decompress(frame, max_length=budget + 1)
-                if not decoder.eof:
-                    return None
-            except (ValueError, OSError):
-                return None
-        return out.decode("utf8", "replace") if len(out) <= budget else None
+            return None
+        try:
+            decoder = ZstdDecompressor()
+            out = decoder.decompress(frame, max_length=MAX_FRAME + 1)
+            if decoder.eof and len(out) <= MAX_FRAME:
+                return out.decode("utf8", "replace")
+        except (ValueError, OSError, ZstdError):
+            pass
+        return None
     cap = lib.ZSTD_getFrameContentSize(frame, len(frame))
-    if cap == 2**64 - 1:  # Unknown size; impose a bound also in this case.
-        cap = 8 << 20
-    if cap > 8 << 20:
+    if cap == 2**64 - 1:
+        cap = MAX_FRAME
+    if cap > MAX_FRAME:
         return None
     out = ctypes.create_string_buffer(cap)
     n = lib.ZSTD_decompress(out, cap, frame, len(frame))
-    return None if lib.ZSTD_isError(n) else out.raw[:n].decode("utf8", "replace")
+    if not lib.ZSTD_isError(n):
+        return ctypes.string_at(out, n).decode("utf8", "replace")
+    return None
 
 
 def config_dir():
@@ -119,6 +144,7 @@ class Snapshot:
         db = self.stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
         return db
 
     @staticmethod
@@ -173,7 +199,7 @@ class Snapshot:
                     chats.setdefault(u, (contacts.get(u, u), tbl, []))[2].append(name)
         return chats
 
-    def query(self, method, chat, query, limit, since, before, decode):
+    def query(self, method, chat, query, limit, since, before, decode, cursor=None):
         chats = self.catalog()
         if method == "list_chats":
             rows = [{"chat": k, "display": v[0]} for k, v in sorted(chats.items())][:limit]
@@ -185,40 +211,37 @@ class Snapshot:
                         "candidates": matches[:10], "source": "snapshot"}
         else:
             matches = chats.keys()
-        results = []
-        undecoded = 0
-        needle = (query or "").casefold()
+        position = parse_cursor(cursor)
+        if position and position[2] not in self.parts:
+            raise ValueError("cursor_source_mismatch")
+        if position and chat and position[3] != matches[0]:
+            raise ValueError("cursor_chat_mismatch")
+        sources = []
         for uid in matches:
-            title, tbl, shards = chats[uid]
+            _, tbl, shards = chats[uid]
             for shard in shards:
                 db = self.parts[shard]
                 self._table(db, tbl, ("local_id", "create_time", "message_content", "local_type"))
-                sql = f'SELECT local_id,create_time,message_content,local_type FROM "{tbl}"'
-                args, filters = [], []
-                if since is not None:
-                    filters.append("create_time >= ?")
-                    args.append(since)
-                if before is not None:
-                    filters.append("create_time < ?")
-                    args.append(before)
-                if filters:
-                    sql += " WHERE " + " AND ".join(filters)
-                sql += " ORDER BY create_time DESC, local_id DESC"
-                if not query:
-                    sql += " LIMIT ?"
-                    args.append(limit)
-                hits = 0
-                for ident, ts, raw, kind in db.execute(sql, args):
-                    text, matched, decoded = decode(raw, kind, needle)
-                    undecoded += int(not decoded)
-                    if not matched:
-                        continue
-                    results.append({"chat": uid, "display": title, "ts": ts, "id": ident,
-                                    "shard": shard, "text": text})
-                    hits += 1
-                    if hits >= limit:
-                        break
-                results.sort(key=lambda r: (r["ts"], r["id"], r["shard"], r["chat"]), reverse=True)
-                del results[limit:]
-        return {"source": "snapshot", "shards": len(self.parts), "messages": results,
-                "undecoded_scanned": undecoded}
+                sources.append(Source(db, tbl, uid, shard))
+        undecoded = 0
+        needle = (query or "").casefold()
+
+        def matches_text(raw, kind):
+            nonlocal undecoded
+            _, matched, decoded = decode(raw, kind, needle)
+            undecoded += int(not decoded)
+            return matched
+
+        keys = newest(sources, limit + 1, since, before, position, matches_text if query else None)
+        page = keys[:limit]
+        messages = []
+        rows = fetch_rows(sources, page, "message_content, local_type")
+        for (ts, ident, shard, uid), (_, raw, kind) in zip(page, rows):
+            text, _, decoded = decode(raw, kind, needle, render=True)
+            if not query:
+                undecoded += int(not decoded)
+            messages.append({"chat": uid, "display": chats[uid][0], "ts": ts, "id": ident,
+                             "shard": shard, "text": text})
+        return {"source": "snapshot", "shards": len(self.parts), "messages": messages,
+                "undecoded_scanned": undecoded, "has_more": len(keys) > limit,
+                "next_cursor": cursor_for(page[-1]) if len(keys) > limit else None}

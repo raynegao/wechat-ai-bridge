@@ -1,11 +1,11 @@
 """Portable MCP for WeChat's visible UI and owner-selected SQLite snapshots."""
 
-from contextlib import contextmanager
 import fcntl
 import json
 import os
 import sqlite3
 import subprocess
+from contextlib import contextmanager
 
 from history_source import Snapshot, config_dir, configured
 
@@ -22,6 +22,7 @@ STRING = {"type": "string", "minLength": 1, "maxLength": 200}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 HISTORY = {"chat": STRING, "limit": LIMIT, "pages": {"type": "integer", "minimum": 1, "maximum": 12},
            "source": {"type": "string", "enum": ["auto", "ui", "snapshot"], "default": "auto"},
+           "cursor": {"type": "string", "maxLength": 2048, "description": "快照翻页时原样传回 next_cursor，保留原筛选条件"},
            "since": {"type": "integer", "description": "仅快照，从该 Unix 秒开始（含）"},
            "before": {"type": "integer", "description": "仅快照，早于该 Unix 秒"}}
 TOOLS = [
@@ -103,15 +104,15 @@ class FullMode:
         submitting = payload.get("action") == "send" and not payload.get("dry_run", True)
         try:
             proc = subprocess.run([self.cli, "portable"], input=json.dumps(payload),
-                                  capture_output=True, text=True, timeout=115)
+                                  capture_output=True, text=True, timeout=115, check=False)
             result = json.loads(proc.stdout) if proc.returncode == 0 else None
             if not isinstance(result, dict):
-                raise ValueError()
+                raise TypeError()
             hint = HINTS.get(result.get("error") or result.get("stop_reason") or result.get("state"))
             if hint:
                 result["hint"] = hint
             return result
-        except (subprocess.TimeoutExpired, ValueError, OSError):
+        except (subprocess.TimeoutExpired, ValueError, TypeError, OSError):
             if submitting:
                 return {"error": "send_outcome_unknown", "sent": None, "retry": False}
             return {"error": "window_tool_unavailable"}
@@ -130,19 +131,23 @@ class FullMode:
             if name == "wechat_read_screen":
                 with ui_lock():
                     return self.native({"action": "read", "limit": min(50, limit)})
+            if "since" in args and "before" in args and args["since"] >= args["before"]:
+                raise ValueError("invalid_time_range")
+
             def snapshot():
                 with Snapshot(configured()) as db:
                     return db.query(name, args.get("chat"), args.get("query"), limit,
-                                    args.get("since"), args.get("before"), self.decode)
+                                    args.get("since"), args.get("before"), self.decode, args.get("cursor"))
             source = args.get("source", "auto")
+            requires_snapshot = any(k in args for k in ("since", "before", "cursor"))
             if name == "list_chats" or source == "snapshot" or (
-                    source == "auto" and ("since" in args or "before" in args or not args.get("chat"))):
+                    source == "auto" and (requires_snapshot or not args.get("chat"))):
                 if "pages" in args:
                     raise ValueError("pages_only_for_ui")
                 return snapshot()
             if not args.get("chat"):
                 return {"error": "ui_requires_chat", "hint": "请打开目标会话并指定其标题。跨会话检索可显式选择 snapshot。"}
-            if "before" in args or "since" in args:
+            if requires_snapshot:
                 raise ValueError("time_range_only_for_snapshot")
             with ui_lock():
                 ui = self.native({"action": "history", "chat": args["chat"], "limit": limit,

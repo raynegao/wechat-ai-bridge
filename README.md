@@ -2,6 +2,35 @@
 
 想让 Codex 帮你查微信历史、发一条消息，请用下面的 **新 Mac 完整模式**。如果只希望 AI 读取当前屏幕，请用[窗口只读模式](#agent-install)。查询结果会进入 AI 聊天，仅授权你愿意分享的数据。
 
+## 3.3.0 查询与发送
+
+**已使用原版 `wechat` 的 Mac** 可以沿用原来的启动命令和数据目录。更新整个仓库后重新连接 MCP，调用 `wechat_status` 核对 `version`。服务由多个 Python 文件组成，请一起更新。新装的 `wechat_full` 提供 6 个工具，`wechat_screen` 提供 2 个，原版 `wechat` 保留 15 个。
+
+**发送默认只预检。** `wechat_send_message` 省略 `dry_run` 或传 `true` 都不会发消息。用户确认收件人和完整正文后，才可显式传布尔值 `false`。`wechat_full` 还会要求机主在 Mac 上确认。原版的预检只核对收件人和窗口状态。若返回 `sent=null` 或 `send_outcome_unknown`，先核实原会话，禁止自动重发。界面回显和本机记录都不能证明对方已收到或已读。
+
+### 原版 15 个工具中的常用查询
+
+| 需要 | 调用示例 |
+|---|---|
+| 找最近活跃的会话 | `list_chats({"order":"recent","limit":10})`，省略 `order` 仍按消息数排序。 |
+| 限定会话和日期查词 | `search_messages({"chat":"示例群","query":"进度","since":"2026-03-01","before":"2026-04-01","paged":true})` |
+| 查看命中前后的对话 | 将命中的 `chat` 和 `id` 传给 `chat_history`，例如 `{"chat":"示例群","around_id":42,"limit":9}`。返回结果含目标消息，按时间倒序。 |
+| 找指定日期的文件 | `chat_media({"chat":"示例群","type":"file","since":"2026-03-01"})` |
+| 连续读取最新消息 | `recent_messages({"limit":20,"paged":true})`，后续带上 `cursor`。 |
+
+`since` 包含起点，`before` 不含终点。可传本地日期、带时区的 ISO 时间、Unix 秒或 13 位毫秒时间戳。无效日期或空区间会报错。查询词忽略大小写，百分号和下划线按字面匹配。搜索覆盖解码后的完整文字和格式化后的消息，长文本尽量显示命中附近的内容。部分复合消息会命中原始字段，显示摘要未必包含该词。
+
+**精确翻页**时保留同一工具和筛选条件，把 `next_cursor` 原样传给下一次调用的 `cursor`，直到 `has_more=false`。游标同时记录时间、消息 ID、分库和会话，避免同一秒多条消息漏读。它只用于定位，不能固定正在更新的数据版本。请像保护会话 ID 一样保护游标。
+
+- `recent_messages` 和 `search_messages` 默认仍返回数组。加 `paged=true` 返回含 `messages`、`has_more`、`next_cursor` 和 `undecoded_scanned` 的对象。
+- `chat_history` 的普通分页和 `chat_media` 同时提供新游标与旧的 `next_before`。使用新游标时不要再把时间上限改为 `next_before`。`around_id` 单独使用。
+- `wechat_full` 的快照查询也支持 `cursor`，时间参数用 Unix 秒。窗口 OCR 仍按页滚动。
+- `undecoded_scanned` 大于零表示遇到无法解码的记录，零命中时尤其需要注意。单条压缩消息的解压上限为 8 MiB。
+
+查询只读已有数据库。原版按会话统计最近时间，先选出需要的消息，再读取正文。进程内只缓存统计值和最近 8 次检索的命中位置，数据库替换后失效。有活跃写入日志时跳过缓存。无持久化全文索引，首次搜索罕见词仍可能遍历整个库。
+
+回归测试使用合成 SQLite 数据、临时 HOME 和模拟窗口。在仓库根目录执行 `python3 -B -m unittest discover -s tests -v`，无需微信登录，也不会发送消息。
+
 <a id="full-agent-install"></a>
 
 ## 复制给 Agent 安装完整模式
@@ -101,7 +130,7 @@ bash install.sh --screen-only
 | `logged_out_or_not_on_chats_tab` | 登录中文版微信，切回聊天页，检查左上角搜索框是否可见。 |
 | 缺少 `message_0.db` 或 `contact.db` | 调用的是依赖聊天库的工具。窗口只读请选 `wechat_screen`，无需找 ZIP 或 Backup 目录。 |
 
-## 旧版工程与原开发环境说明
+## 原版工程与原开发环境说明
 
 原来不带参数启动的 `server.py` 仍列出 **15 个**工具，依赖原开发机已有的数据和同步环境。以下为历史工程记录。新 Mac 请使用页首的 `--full` 或 `--screen-only` 指令，无需执行下文步骤。
 
@@ -223,7 +252,7 @@ claude mcp add wechat -- python3 "$PWD/server.py"
 
 - 收件人只接受精确匹配（username、备注、昵称、微信号之一完全相等）；同名、找不到、或搜索词会被别的好友/群名包含（首个结果可能不是目标）一律拒绝。
 - `dry_run=true` 只解析收件人、检查微信进程和主窗口，不碰界面。
-- 同一时间只允许一条发送（`.send.lock`）。每次发送在 `send-audit.log` 记时间、收件人、字数、结果，不记正文。
+- 同一时间只允许一条发送（`.send.lock`）。`send_busy` 检查实际持锁情况。3.3.0 起新增的 `send-audit.log` 记录仅含时间、字数和结果。旧日志保持原样。
 - MCP 客户端的辅助功能权限和屏幕录制权限必须已授权（CGEvent 键鼠和截图都依赖它）。
 
 ### 2026-12-02 现状与已知限制（DSH）

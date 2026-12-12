@@ -16,3 +16,18 @@ __pycache__/
 # 分架构二进制只留通用包
 bin/wechat-cli4x-arm64
 bin/wechat-cli4x-x86_64
+# 本机规则、SQLite 辅助文件和诊断输出
+/AGENTS.md
+/CLAUDE.md
+*.db-*
+*.db.tmp.*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.log
+*.key
+*keys*.json
+.env
+.env.*
+.ruff_cache/

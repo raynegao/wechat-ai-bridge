@@ -14,17 +14,39 @@ message_content 实为 zstd 压缩数据（魔数 28 b5 2f fd），解压后是 
 或纯文本。local_type >= 2^31 的复合消息 = (appmsg_type << 28) | 49；
 local_type == 1 的文本消息同样可能被 zstd 压缩。
 """
-import argparse, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from collections import OrderedDict
+from contextlib import closing
 from datetime import datetime
-
-try:
-    import zstandard as _zstd_mod
-except Exception:
-    _zstd_mod = None
-ZSTD_CLI = shutil.which("zstd") or next(
-    (p for p in ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd") if os.access(p, os.X_OK)), "")
+from functools import cached_property
+from pathlib import Path
+from typing import ClassVar
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BRIDGE_DIR not in sys.path:  # Python -I excludes the script directory.
+    sys.path.insert(0, BRIDGE_DIR)
+
+from history_source import ZSTD_MAGIC, decode_frame
+from message_query import (
+    Source,
+    cursor_for,
+    fetch_rows,
+    newest,
+    parse_cursor,
+    time_filter,
+)
+
+VERSION = "3.3.0"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
@@ -67,82 +89,45 @@ def iso(ts):
     """unix 秒 -> 'YYYY-MM-DD HH:MM:SS'"""
     try:
         return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
+    except (ValueError, TypeError, OSError, OverflowError):
         return str(ts)
 
-def parse_time(s):
-    """'YYYY-MM-DD HH:MM:SS' / ISO / epoch 字符串 -> epoch 秒, 失败返回 None"""
-    if s is None:
+def parse_time(value):
+    """Local or timezone-aware ISO dates, Unix seconds and Unix milliseconds."""
+    if value is None:
         return None
-    if isinstance(s, (int, float)):
-        return int(s)
-    s = str(s).strip()
-    if not s:
-        return None
-    if re.fullmatch(r"\d{9,13}", s):
-        return int(s[:10])
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"-?\d{1,13}", value.strip())):
+        number = int(value)
+        if abs(number) > 9999999999999:
+            raise ValueError("invalid_time")
+        return number // 1000 if abs(number) >= 10**12 else number
+    if isinstance(value, str):
         try:
-            return int(datetime.strptime(s, fmt).timestamp())
-        except ValueError:
-            continue
-    return None
+            stamp = value.strip()
+            if stamp.endswith("Z"):
+                stamp = stamp[:-1] + "+00:00"
+            return int(datetime.fromisoformat(stamp).timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise ValueError("invalid_time")
+
 
 def _as_text(raw):
     if raw is None:
         return ""
     if isinstance(raw, (bytes, bytearray)):
-        try:
-            return raw.decode("utf-8", "ignore")
-        except Exception:
-            return ""
+        return raw.decode("utf-8", "ignore")
     return str(raw)
 
-ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-
 def inflate_zstd(raw):
-    """zstd 压缩 BLOB -> 明文 str，未压缩或失败返回 None。
-
-    微信 4.1.x 的 message_content 可能整条是 zstd 帧（魔数 28 b5 2f fd），
-    解压后是 appmsg XML 或纯文本。分三层兜底：zstandard 单帧 -> 流式 -> zstd CLI。
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        try:
-            b = raw.encode("latin-1")   # _as_text 解码过的文本做无损往返
-        except UnicodeEncodeError:      # 已是含中文的明文 -> 不可能带 zstd 魔数
-            return None
-    else:
-        b = bytes(raw)
-    i = b.find(ZSTD_MAGIC)
-    if i < 0:
-        return None
-    frame = b[i:]
-    if _zstd_mod is not None:
-        d = _zstd_mod.ZstdDecompressor()
-        try:
-            out = d.decompress(frame, max_output_size=32 * 1024 * 1024)
-            return out.decode("utf-8", "ignore")
-        except Exception:
-            try:
-                out = d.stream_reader(frame).readall()
-                return out.decode("utf-8", "ignore")
-            except Exception:
-                pass
-    if os.path.exists(ZSTD_CLI):
-        try:
-            r = subprocess.run([ZSTD_CLI, "-d", "-c"], input=frame,
-                               capture_output=True, timeout=10)
-            if r.returncode == 0 and r.stdout:
-                return r.stdout.decode("utf-8", "ignore")
-        except Exception:
-            pass
+    if isinstance(raw, (bytes, bytearray)) and ZSTD_MAGIC in raw:
+        return decode_frame(bytes(raw))
     return None
+
 
 def _xml_field(text, tag):
     """提取 <tag ...>值</tag>，剥 CDATA，html.unescape。失败返回 ''。"""
-    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", text, re.S)
+    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", text, re.DOTALL)
     if not m:
         return ""
     v = m.group(1)
@@ -174,7 +159,7 @@ def _refer_summary(content, depth=0):
         title = _xml_field(s, "title")
         des = _xml_field(s, "des")
         if at in (49, 57):                    # 嵌套引用
-            m = re.search(r"<refermsg>.*?</refermsg>", s, re.S)
+            m = re.search(r"<refermsg>.*?</refermsg>", s, re.DOTALL)
             rname = rc = ""
             if m:
                 rname = _xml_field(m.group(0), "displayname")
@@ -214,7 +199,7 @@ def parse_appmsg(text, local_type):
     des = _xml_field(text, "des")
     has_refer = "<refermsg>" in text           # 外层出现 refermsg 即引用回复(type 可能缺/错)
     if atype in (49, 57) or has_refer:        # 引用回复
-        m = re.search(r"<refermsg>.*?</refermsg>", text, re.S)
+        m = re.search(r"<refermsg>.*?</refermsg>", text, re.DOTALL)
         rname = rcontent = ""
         if m:
             rname = _xml_field(m.group(0), "displayname")   # 被引用人
@@ -259,32 +244,37 @@ def parse_appmsg(text, local_type):
         return (title + (f" — {des}" if des else "")).strip()
     return ""
 
-def clean_content(raw, local_type):
+_TAGS = re.compile(r"<[^>]+>")
+_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1f]")
+
+
+def clean_content(raw, local_type, max_len=MAX_TEXT_LEN):
     """消息内容清洗: 解压 / 撤回识别 / appmsg 解析 / XML 剥离 / 截断"""
-    if raw is None:
-        raw = ""
-    inflated = inflate_zstd(raw)               # 压缩 BLOB 优先解压
-    text = inflated if inflated is not None else _as_text(raw)
+    if isinstance(raw, bytes) and ZSTD_MAGIC in raw:
+        raw = decode_frame(raw)
+        if raw is None:
+            return "[未解码的压缩消息]"
+    text = _as_text(raw)
     if "<sysmsg type=\"revokemsg\"" in text:
         return "[撤回了一条消息]"
     text = text.replace("\x00", "")
     # 复合消息(位标志编码) -> 解压出的 appmsg XML 解析成人读文本
-    if local_type is not None and local_type >= COMPOSITE_FLAG:
+    if local_type is not None and (local_type >= COMPOSITE_FLAG or (local_type == 49 and "<appmsg" in text)):
         parsed = parse_appmsg(text, local_type)
-        return (parsed or "[复合消息]")[:MAX_TEXT_LEN]
+        return (parsed or "[复合消息]")[:max_len]
     # 常见系统消息 XML -> 只留类型标签
     m = re.search(r"<sysmsg type=\"([^\"]+)\"", text)
     if m and len(text) > 400 and m.group(1) != "revokemsg":
         return f"[系统消息:{m.group(1)}]"
-    text = re.sub(r"<[^>]+>", "", text)          # 剥 XML 标签
+    text = _TAGS.sub("", text)          # 剥 XML 标签
     text = re.sub(r"\s+", " ", text).strip()
     # 二进制兜底: 引用/图片类消息的 message_content 可能是其他压缩/加密数据
     if text:
-        ctrl = sum(1 for ch in text[:300] if ord(ch) < 9 or 14 <= ord(ch) <= 31)
+        ctrl = len(_CONTROLS.findall(text[:300]))
         if ctrl > 8 or (ctrl > 3 and ctrl / max(1, len(text[:300])) > 0.05):
             return f"[{TYPE_LABELS.get(local_type, 'type_' + str(local_type))}]"
     if text:
-        return text[:MAX_TEXT_LEN]
+        return text[:max_len]
     # 空文本 -> 按类型给标签
     if local_type is not None:
         if local_type >= COMPOSITE_FLAG:
@@ -292,9 +282,55 @@ def clean_content(raw, local_type):
         return f"[{TYPE_LABELS.get(local_type, 'type_' + str(local_type))}]"
     return ""
 
+
+def excerpt(text, needle):
+    """For a long visible match, keep the match and its surrounding text in the result."""
+    if len(text) <= MAX_TEXT_LEN or not needle:
+        return text[:MAX_TEXT_LEN]
+    folded = text.casefold()
+    pos = folded.find(needle)
+    if pos < 0 or needle in text[:MAX_TEXT_LEN].casefold():
+        return text[:MAX_TEXT_LEN]
+    if len(folded) != len(text):
+        # A casefold can expand a single character, e.g. ß -> ss.
+        pos_folded, pos = pos, 0
+        while pos_folded > 0:
+            pos_folded -= len(text[pos].casefold())
+            pos += 1
+    start = max(0, min(pos - MAX_TEXT_LEN // 3, len(text) - MAX_TEXT_LEN + 1))
+    return "…" + text[start:start + MAX_TEXT_LEN - 1]
+
+
+def searchable(raw, kind, needle, render=False):
+    """Search decoded content before display truncation, including formatted replies."""
+    if isinstance(raw, bytes) and ZSTD_MAGIC in raw:
+        raw = decode_frame(raw)
+        if raw is None:
+            return "[未解码的压缩消息]", not needle, False
+    text = _as_text(raw)
+    if not needle or render:
+        return excerpt(clean_content(text, kind, None), needle), True, True
+    # A CJK substring can be compared verbatim without folding a long XML body.
+    folded = text if "\u4e00" <= needle[0] <= "\u9fff" and not needle.islower() else text.casefold()
+    if needle in folded:
+        return "", True, True
+    # Plain messages can only introduce matches through normalization, tag
+    # removal or a generated label. Skip the XML parser for straightforward misses.
+    if kind == 1 and text and "<" not in text and "\x00" not in text and " " not in needle and needle not in "[文本]":
+        return "", False, True
+    if (kind in (3, 34, 43, 47) and " " not in needle and "<sysmsg" not in text
+            and needle not in f"[{TYPE_LABELS[kind]}]"):
+        # Stripping XML can concatenate separate text nodes, but never invent a
+        # new character. Only a hit in the joined nodes needs full rendering.
+        joined = _TAGS.sub("", folded.replace("\x00", ""))
+        if needle not in joined:
+            return "", False, True
+    return "", needle in clean_content(text, kind, None).casefold(), True
+
+
 # ---------------------------------------------------------------- media
 
-_FILE_EXT_RE = re.compile(rb"\.(pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt|csv|png|jpe?g|mp4|mp3|mov|heic|pages|key|numbers)\b", re.I)
+_FILE_EXT_RE = re.compile(rb"\.(pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt|csv|png|jpe?g|mp4|mp3|mov|heic|pages|key|numbers)\b", re.IGNORECASE)
 
 def parse_media_ref(blob):
     """从 packed_info_data 提取媒体引用。
@@ -335,7 +371,44 @@ def media_exists(path):
 
 # ---------------------------------------------------------------- store
 
+def _open_reader(path):
+    # Published files are replaced atomically. A checkpointed WAL-mode database
+    # without sidecars cannot open in mode=ro on some macOS SQLite builds.
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    if _generation(path) is not None and not os.path.exists(path + "-shm"):
+        uri += "&immutable=1"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA mmap_size=16777216")
+        db.execute("BEGIN")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _generation(path):
+    """Cache counts only for a stable, checkpointed file. A rename invalidates it."""
+    try:
+        st = os.stat(path)
+        for suffix in ("-wal", "-journal"):
+            other = path + suffix
+            if os.path.exists(other) and os.stat(other).st_size:
+                return None
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return None
+
+
 class Store:
+    _last_stats = (None, {})
+    _hits: ClassVar[OrderedDict] = OrderedDict()  # Only key tuples, never bodies. Bounded and per generation.
+    _hit_generation = None
+    _fields = "local_type, real_sender_id, create_time, message_content"
+
     def __init__(self):
         for f, name in ((MSG_DB, "message_0.db"), (CONTACT_DB, "contact.db")):
             if not os.path.isfile(f):
@@ -343,62 +416,86 @@ class Store:
                     f"缺少明文库 plain/{name}，无法查询历史记录。"
                     "可手动打开微信会话，用 wechat_read_screen 读取窗口中可见的文字。"
                 )
-        self.msg = sqlite3.connect(f"file:{MSG_DB}?mode=ro", uri=True)
-        self.ct = sqlite3.connect(f"file:{CONTACT_DB}?mode=ro", uri=True)
-        # 会话清单: Name2Id(user_name, is_session), is_session=0 => 自己
-        self.sessions = []
-        self.self_wxid = None
+        self.generation = _generation(MSG_DB)
+        self.msg = self.ct = None
         try:
-            for uname, is_sess in self.msg.execute("SELECT user_name, is_session FROM Name2Id"):
-                self.sessions.append(uname)
-                if not is_sess and self.self_wxid is None:
-                    self.self_wxid = uname
-        except sqlite3.Error:
-            pass
-        # 联系人缓存: username -> (remark, nick_name, alias)
-        self.contacts = {}
-        try:
-            for uname, remark, nick, alias in self.ct.execute(
-                "SELECT username, remark, nick_name, alias FROM contact"):
-                self.contacts[uname] = (remark or "", nick or "", alias or "")
-        except sqlite3.Error:
-            pass
-        self._chat_cache = {}
+            self.msg = _open_reader(MSG_DB)
+            self.ct = _open_reader(CONTACT_DB)
+            names = list(self.msg.execute("SELECT rowid, user_name, is_session FROM Name2Id"))
+            if self.generation != _generation(MSG_DB):
+                self.generation = None
+            if Store._hit_generation != self.generation:
+                Store._hits.clear()
+                Store._hit_generation = self.generation
+            self.senders = {sid: u for sid, u, _ in names if isinstance(u, str) and u}
+            self.self_wxid = next((u for _, u, session in names if not session), None)
+        except BaseException:
+            self.close()
+            raise
 
-    # ---------------- 基础映射 ----------------
-    def _table(self, uname):
+    @cached_property
+    def tables(self):
+        names = {r[0] for r in self.msg.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*'")}
+        return {u: t for u in self.senders.values() if (t := self._table(u)) in names}
+
+    @cached_property
+    def contacts(self):
+        return {
+            u: (remark or "", nick or "", alias or "")
+            for u, remark, nick, alias in self.ct.execute(
+                "SELECT username, remark, nick_name, alias FROM contact")
+            if isinstance(u, str) and u
+        }
+
+    def close(self):
+        for db in (self.ct, self.msg):
+            if db is not None:
+                db.close()
+
+    def _stats(self):
+        # No connection, message content or search terms survive the request.
+        previous, data = Store._last_stats
+        if self.generation is not None and self.generation == previous:
+            return data
+        data = {t: self.msg.execute(f'SELECT count(*), max(create_time) FROM "{t}"').fetchone()
+                for t in self.tables.values()}
+        if self.generation is not None and self.generation == _generation(MSG_DB):
+            Store._last_stats = self.generation, data
+        return data
+
+    @staticmethod
+    def _table(uname):
         return "Msg_" + hashlib.md5(uname.encode("utf-8")).hexdigest()
 
-    def _has_table(self, name):
-        try:
-            self.msg.execute(f'SELECT 1 FROM "{name}" LIMIT 1')
-            return True
-        except sqlite3.Error:
-            return False
-
     def display(self, uname):
-        """wxid -> 显示名 (remark || nick_name || alias || 原 wxid)"""
         if uname in self.contacts:
             remark, nick, alias = self.contacts[uname]
             return remark or nick or alias or uname
         return uname
 
-    def is_group(self, uname):
-        return uname.endswith("@chatroom") or "@chatroom" in uname
+    @staticmethod
+    def is_group(uname):
+        return "@chatroom" in uname
 
     def find_chat(self, name):
-        """按 username 精确匹配; 或按显示名/备注模糊匹配 -> username 列表"""
-        if name in self.sessions:
+        if name in self.tables:
             return name
-        if name in self.contacts and name in self.sessions:
-            return name
-        hits = []
-        key = name.lower()
-        for uname in self.sessions:
-            disp = self.display(uname).lower()
-            if key in uname.lower() or (key and key in disp):
-                hits.append(uname)
-        return hits  # [] 或候选列表
+        key = name.casefold()
+        exact, partial = [], []
+        for uname in self.tables:
+            choices = (uname, *self.contacts.get(uname, ()))
+            fields = [v.casefold() for v in choices if v]
+            if key in fields:
+                exact.append(uname)
+            elif any(key in v for v in fields):
+                partial.append(uname)
+        hits = exact or partial
+        if not hits:
+            return {"error": "chat_not_found", "hint": "请用 search_contacts 核对名称及会话是否有历史。"}
+        if len(hits) > 1:
+            return {"ambiguous": hits[:10], "hint": "匹配到多个会话，请用完整 wxid 或更精确的名称"}
+        return hits[0]
 
     # ---------------- 发送者判断 ----------------
     def resolve_sender(self, uname, real_sender_id, content):
@@ -408,7 +505,10 @@ class Store:
         if real_sender_id == SYS_SENDER_ID:
             return None, False  # 系统
         content = _as_text(content)
-        if self.is_group(uname) and content:
+        if self.is_group(uname):
+            sender = self.senders.get(real_sender_id)
+            if sender and content.startswith(sender + ":"):
+                return sender, sender == self.self_wxid
             m = re.match(r"^wxid_[0-9A-Za-z_\-]+:", content)
             if m:
                 wx = m.group(0)[:-1]
@@ -416,30 +516,28 @@ class Store:
             m = re.match(r"^[a-z]+_[0-9A-Za-z_\-]+:", content)  # gh_/filehelper 等
             if m:
                 return m.group(0)[:-1], False
-            return None, False  # 群内无法确定发言人（复合消息等）
+            return self.senders.get(real_sender_id), False
         # 单聊: 对方即会话本人
         if uname == self.self_wxid:
             return uname, True
         return uname, False
 
-    @staticmethod
-    def strip_prefix(uname, content):
-        """群消息剥发言人前缀; 单聊原样。"""
-        content = _as_text(content)
-        if content and (uname.endswith("@chatroom") or "@chatroom" in uname):
-            return re.sub(r"^(wxid_[0-9A-Za-z_\-]+|[a-z]+_[0-9A-Za-z_\-]+):\s*", "", content)
-        return content
-
-    def render(self, uname, row):
+    def render(self, uname, row, needle=""):
         """一行消息 -> 结构化 dict"""
-        (local_id, local_type, sort_seq, sender_id, create_time, content) = row
+        (local_id, local_type, sender_id, create_time, content) = row
         # 群消息发言人前缀位于压缩内容内部: 先解压再做 sender 判定与剥前缀
-        work = inflate_zstd(content)
-        if work is None:
-            work = content
+        compressed = isinstance(content, bytes) and ZSTD_MAGIC in content
+        work = decode_frame(content) if compressed else content
         sender_wxid, is_me = self.resolve_sender(uname, sender_id, work)
-        body = clean_content(self.strip_prefix(uname, work), local_type)
-        sender_disp = "我" if is_me else (self.display(sender_wxid) if sender_wxid else "系统")
+        if (self.is_group(uname) and sender_wxid and not is_me
+                and _as_text(work).startswith(sender_wxid + ":")):
+            work = _as_text(work)[len(sender_wxid) + 1:].lstrip()
+        if compressed and work is None:
+            body = "[未解码的压缩消息]"
+        else:
+            body = excerpt(clean_content(work, local_type, None), needle)
+        fallback = "系统" if sender_id == SYS_SENDER_ID else "未知发言人"
+        sender_disp = "我" if is_me else (self.display(sender_wxid) if sender_wxid else fallback)
         label = TYPE_LABELS.get(local_type)
         if not label:
             m = re.match(r"^\[([^\]:]+)\]", body)   # 从渲染文本取类型标签
@@ -460,146 +558,126 @@ class Store:
         }
 
     # ---------------- 工具实现 ----------------
-    def list_chats(self, limit=200):
+    def list_chats(self, limit=200, order="count"):
+        stats = self._stats()
+        chats = [u for u in self.tables if u != self.self_wxid]
+        index = 1 if order == "recent" else 0
+        chats.sort(key=lambda u: stats[self.tables[u]][index] or 0, reverse=True)
         out = []
-        for uname in self.sessions:
-            if uname == self.self_wxid:
-                continue
-            t = self._table(uname)
-            if not self._has_table(t):
-                continue
-            try:
-                cnt = self.msg.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
-                last = self.msg.execute(
-                    f'SELECT create_time FROM "{t}" ORDER BY create_time DESC LIMIT 1'
-                ).fetchone()
-            except sqlite3.Error:
-                continue
-            out.append({
-                "username": uname,
-                "display": self.display(uname),
-                "is_group": self.is_group(uname),
-                "msg_count": cnt,
-                "last_time": iso(last[0]) if last else None,
-            })
-        out.sort(key=lambda c: c["msg_count"], reverse=True)
-        return out[:limit]
+        for u in chats[:limit]:
+            count, last = stats[self.tables[u]]
+            out.append({"username": u, "display": self.display(u), "is_group": self.is_group(u),
+                        "msg_count": count, "last_time": iso(last) if last is not None else None})
+        return out
 
-    def recent_messages(self, limit=20, before=None):
-        """跨会话最新消息: 每表取最新一条再按时间合并取前 N"""
+    def _messages(self, limit, since, before, cursor, paged, query=None, chat=None):
+        position = parse_cursor(cursor)
+        if position and position[2]:
+            return {"error": "cursor_source_mismatch"}
+        if chat:
+            uname = self.find_chat(chat)
+            if not isinstance(uname, str):
+                return uname
+            if position and position[3] != uname:
+                return {"error": "cursor_chat_mismatch"}
+            sources = [Source(self.msg, self.tables[uname], uname, "")]
+        else:
+            stats = self._stats()
+            sources = [Source(self.msg, t, u, "", stats[t][1])
+                       for u, t in self.tables.items() if stats[t][0]]
+            sources.sort(key=lambda s: s.latest, reverse=True)
+        needle = query.casefold() if query else ""
+        undecoded = 0
+
+        def match(raw, kind):
+            nonlocal undecoded
+            _, ok, decoded = searchable(raw, kind, needle)
+            if not decoded:
+                undecoded += 1
+            return ok
+
+        page_requested = paged or position is not None
+        count = limit + int(page_requested)
+        start, stop = parse_time(since), parse_time(before)
+        cached = digest = None
+        if needle and self.generation is not None and self.generation == Store._hit_generation:
+            # Hash query parameters so the cache does not retain the user's search text.
+            params = [needle, uname if chat else None, start, stop, position, count]
+            digest = hashlib.sha256(json.dumps(params).encode()).digest()
+            cached = Store._hits.get(digest)
+        if cached is not None:
+            keys, undecoded = cached
+            Store._hits.move_to_end(digest)
+        else:
+            keys = newest(sources, count, start, stop, position, match if needle else None)
+            if digest is not None and self.generation == Store._hit_generation:
+                Store._hits[digest] = keys, undecoded
+                if len(Store._hits) > 8:
+                    Store._hits.popitem(last=False)
+        page = keys[:limit]
+        rows = fetch_rows(sources, page, self._fields)
+        messages = [self.render(key[3], row, needle) for key, row in zip(page, rows)]
+        if not needle:
+            undecoded = sum(m["content"] == "[未解码的压缩消息]" for m in messages)
+        if not page_requested:
+            return messages
+        return {"messages": messages, "count": len(messages), "has_more": len(keys) > limit,
+                "next_cursor": cursor_for(page[-1]) if len(keys) > limit else None,
+                "undecoded_scanned": undecoded}
+
+    def recent_messages(self, limit=20, before=None, since=None, cursor=None, paged=False):
+        return self._messages(limit, since, before, cursor, paged)
+
+    def chat_history(self, chat, limit=50, before=None, since=None, cursor=None, around_id=None):
+        uname = self.find_chat(chat)
+        if not isinstance(uname, str):
+            return uname
         before_ts = parse_time(before)
-        per_chat = max(3, limit)
-        pool = []
-        for uname in self.sessions:
-            t = self._table(uname)
-            if not self._has_table(t):
-                continue
-            q = f'SELECT local_id, local_type, sort_seq, real_sender_id, create_time, message_content FROM "{t}"'
-            args = []
-            if before_ts:
-                q += " WHERE create_time < ?"
-                args.append(before_ts)
-            q += " ORDER BY create_time DESC, local_id DESC LIMIT ?"
-            args.append(per_chat)
-            try:
-                for row in self.msg.execute(q, args):
-                    pool.append(self.render(uname, row))
-            except sqlite3.Error:
-                continue
-        pool.sort(key=lambda m: (m["ts"], m["id"]), reverse=True)
-        return pool[:limit]
+        result = {"chat": uname, "chat_display": self.display(uname), "is_group": self.is_group(uname),
+                  "before": before_ts}
+        if around_id is not None:
+            # Follow a search hit by (chat, local_id), even with out-of-order local IDs.
+            table = self.tables[uname]
+            anchor = self.msg.execute(f'SELECT create_time, local_id FROM "{table}" WHERE local_id=?',
+                                      (around_id,)).fetchone()
+            if not anchor:
+                return {"error": "message_not_found"}
+            def side(op, order, count):
+                return self.msg.execute(
+                    f'SELECT local_id, {self._fields} FROM "{table}" '
+                    f'WHERE (create_time, local_id) {op} (?, ?) '
+                    f'ORDER BY create_time {order}, local_id {order} LIMIT ?', (*anchor, count)).fetchall()
+            newer = side(">", "ASC", limit // 2)
+            older = side("<=", "DESC", limit - len(newer))
+            if len(newer) + len(older) < limit and len(newer) == limit // 2:
+                newer = side(">", "ASC", limit - len(older))
+            rows = newer[::-1] + older
+            result.update(around_id=around_id, count=len(rows),
+                          messages=[self.render(uname, row) for row in rows])
+        else:
+            result.update(self._messages(limit, since, before, cursor, True, chat=uname))
+        messages = result["messages"]
+        result["next_before"] = messages[-1]["ts"] if messages else None
+        return result
 
-    def chat_history(self, chat, limit=50, before=None):
-        hits = self.find_chat(chat)
-        if hits == [] or isinstance(hits, str) is False and len(hits) == 0:
-            return {"error": f"未找到会话: {chat}"}
-        if isinstance(hits, str):
-            hits = [hits]
-        if len(hits) > 1:
-            return {"ambiguous": hits[:10], "hint": "匹配到多个会话，请用完整 wxid 或更精确的名称"}
-        uname = hits[0]
-        t = self._table(uname)
-        before_ts = parse_time(before)
-        q = f'SELECT local_id, local_type, sort_seq, real_sender_id, create_time, message_content FROM "{t}"'
-        args = []
-        if before_ts:
-            q += " WHERE create_time < ?"
-            args.append(before_ts)
-        q += " ORDER BY create_time DESC, local_id DESC LIMIT ?"
-        args.append(limit)
-        rows = self.msg.execute(q, args).fetchall()
-        msgs = [self.render(uname, r) for r in rows]
-        return {
-            "chat": uname,
-            "chat_display": self.display(uname),
-            "is_group": self.is_group(uname),
-            "count": len(msgs),
-            "before": before_ts,
-            "next_before": msgs[-1]["ts"] if msgs else None,  # 翻页游标
-            "messages": msgs,
-        }
-
-    def search_messages(self, query, limit=30):
-        q = query
-        found = []
-        seen = set()
-        # 压缩消息(zstd BLOB)LIKE 匹配不到: 用魔数过滤后解压再 Python 匹配
-        magic = "X'28B52FFD' || '%'"
-        for uname in self.sessions:
-            t = self._table(uname)
-            if not self._has_table(t):
-                continue
-            try:
-                rows = self.msg.execute(
-                    f'SELECT local_id, local_type, sort_seq, real_sender_id, create_time, message_content '
-                    f'FROM "{t}" WHERE message_content LIKE ? ORDER BY create_time DESC LIMIT ?',
-                    (f"%{q}%", limit)).fetchall()
-            except sqlite3.Error:
-                rows = []
-            for row in rows:
-                key = (uname, row[0])
-                if key not in seen:
-                    seen.add(key)
-                    found.append(self.render(uname, row))
-            try:
-                zrows = self.msg.execute(
-                    f'SELECT local_id, local_type, sort_seq, real_sender_id, create_time, message_content '
-                    f'FROM "{t}" WHERE message_content LIKE {magic}').fetchall()
-            except sqlite3.Error:
-                zrows = []
-            for row in zrows:
-                key = (uname, row[0])
-                if key in seen:
-                    continue
-                work = inflate_zstd(row[5])
-                if not work:
-                    continue
-                body = clean_content(self.strip_prefix(uname, work), row[1])
-                if q not in work and q not in body:
-                    continue
-                seen.add(key)
-                found.append(self.render(uname, row))
-        found.sort(key=lambda m: (m["ts"], m["id"]), reverse=True)
-        return found[:limit]
+    def search_messages(self, query, limit=30, chat=None, since=None, before=None, cursor=None, paged=False):
+        return self._messages(limit, since, before, cursor, paged, query=query, chat=chat)
 
     def search_contacts(self, query, limit=30):
-        q = f"%{query}%"
+        key = query.casefold()
+        ranked = []
+        for uname, fields in self.contacts.items():
+            remark, nick, alias = fields
+            if (key in uname.casefold() or key in remark.casefold()
+                    or key in nick.casefold() or key in alias.casefold()):
+                exact = any(key == v.casefold() for v in (uname, *fields))
+                ranked.append((not exact, uname not in self.tables, uname))
         out = []
-        try:
-            rows = self.ct.execute(
-                "SELECT username, remark, nick_name, alias FROM contact "
-                "WHERE username LIKE ? OR remark LIKE ? OR nick_name LIKE ? OR alias LIKE ? LIMIT ?",
-                (q, q, q, q, limit * 3)).fetchall()
-        except sqlite3.Error:
-            return out
-        for uname, remark, nick, alias in rows:
-            out.append({
-                "username": uname,
-                "display": remark or nick or alias or uname,
-                "remark": remark, "nick_name": nick, "alias": alias,
-                "is_group": self.is_group(uname),
-            })
-        return out[:limit]
+        for _, _, u in sorted(ranked)[:limit]:
+            remark, nick, alias = self.contacts[u]
+            out.append({"username": u, "display": self.display(u), "remark": remark,
+                        "nick_name": nick, "alias": alias, "is_group": self.is_group(u)})
+        return out
 
     # ---------------- 媒体 ----------------
     def _media_path(self, uname, mtype, ref_md5, ref_name, ts):
@@ -658,59 +736,39 @@ class Store:
             "path": path, "available": path is not None,
         }
 
-    def chat_media(self, chat, mtype="all", limit=30, before=None):
-        """指定会话的媒体消息清单（附本地导出路径）。mtype: all|image|video|file"""
-        hits = self.find_chat(chat)
-        if not hits:
-            return {"error": f"未找到会话: {chat}"}
-        if isinstance(hits, str):
-            hits = [hits]
-        if len(hits) > 1:
-            return {"ambiguous": hits[:10], "hint": "匹配到多个会话，请用完整 wxid 或更精确的名称"}
-        uname = hits[0]
-        tbl = self._table(uname)
-        if not self._has_table(tbl):
-            return {"error": f"会话 {chat} 无消息表"}
-        types = (3, 43, 25769803825) if mtype == "all" else (MEDIA_TYPES.get(mtype, 0),)
-        before_ts = parse_time(before) if before else None
-        sql = f"SELECT local_id, create_time, local_type, packed_info_data FROM {tbl} " \
-              f"WHERE local_type IN ({','.join('?' * len(types))})"
-        args = list(types)
-        if before_ts:
-            sql += " AND create_time < ?"
-            args.append(before_ts)
+    def chat_media(self, chat, mtype="all", limit=30, before=None, since=None, cursor=None):
+        """指定会话的媒体消息清单。"""
+        uname = self.find_chat(chat)
+        if not isinstance(uname, str):
+            return uname
+        tbl = self.tables[uname]
+        types = tuple(MEDIA_TYPES.values()) if mtype == "all" else (MEDIA_TYPES[mtype],)
+        position = parse_cursor(cursor)
+        if position and (position[2] or position[3] != uname):
+            return {"error": "cursor_chat_mismatch"}
+        where, args = time_filter(Source(self.msg, tbl, uname, ""), parse_time(since),
+                                  parse_time(before), position)
+        sql = f'SELECT local_id, create_time, local_type, packed_info_data FROM "{tbl}"' + where
+        sql += (" AND " if where else " WHERE ") + f"local_type IN ({','.join('?' * len(types))})"
         sql += " ORDER BY create_time DESC, local_id DESC LIMIT ?"
-        args.append(limit)
-        try:
-            rows = self.msg.execute(sql, args).fetchall()
-        except sqlite3.Error as e:
-            return {"error": str(e)}
-        out = [self._media_row(uname, r) for r in rows]
-        return {
-            "chat": chat, "username": uname, "type": mtype,
-            "count": len(out), "media": out,
-            "next_before": iso(out[-1]["time"]) if len(out) == limit else None,
-        }
+        rows = self.msg.execute(sql, [*args, *types, limit + 1]).fetchall()
+        out = [self._media_row(uname, row) for row in rows[:limit]]
+        more = len(rows) > limit
+        return {"chat": chat, "username": uname, "type": mtype, "count": len(out), "media": out,
+                "has_more": more, "next_before": out[-1]["time"] if len(out) == limit else None,
+                "next_cursor": cursor_for((rows[limit - 1][1], rows[limit - 1][0], "", uname)) if more else None}
 
     def get_media(self, chat, local_id):
         """按 local_id 取单条媒体消息的本地路径"""
-        hits = self.find_chat(chat)
-        if not hits:
-            return {"error": f"未找到会话: {chat}"}
-        if isinstance(hits, str):
-            hits = [hits]
-        if len(hits) > 1:
-            return {"ambiguous": hits[:10], "hint": "匹配到多个会话，请用完整 wxid 或更精确的名称"}
-        uname = hits[0]
-        tbl = self._table(uname)
-        try:
-            row = self.msg.execute(
-                f"SELECT local_id, create_time, local_type, packed_info_data FROM {tbl} WHERE local_id=?",
-                (local_id,)).fetchone()
-        except sqlite3.Error as e:
-            return {"error": str(e)}
+        uname = self.find_chat(chat)
+        if not isinstance(uname, str):
+            return uname
+        tbl = self.tables[uname]
+        row = self.msg.execute(
+            f'SELECT local_id, create_time, local_type, packed_info_data FROM "{tbl}" WHERE local_id=?',
+            (local_id,)).fetchone()
         if row is None:
-            return {"error": f"会话 {chat} 无 local_id={local_id} 的消息"}
+            return {"error": "message_not_found"}
         return self._media_row(uname, row)
 
 # ---------------------------------------------------------------- wecom
@@ -747,36 +805,18 @@ def wecom_parse_content(raw):
     if isinstance(raw, str):
         return raw.strip()
     b = bytes(raw)
-    try:
-        s = b.decode("utf-8", "ignore")
-        chunks = []
-        for c in _WECOM_TEXT_RE.findall(s):
-            c = c.strip()
-            if not c:
-                continue
-            # 纯 hex 串（≥16 位）是二进制字段被误提取，不是文本
-            if len(c) >= 16 and re.fullmatch(r"[0-9a-fA-F]+", c):
-                continue
-            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in c)
-            # 短文本（如 "1"、"好"）在很短的消息里是完整内容
-            if has_cjk and len(c) >= 1:
-                chunks.append(c)
-            elif not has_cjk and (len(c) >= 3 or (len(c) >= 1 and len(b) <= 32)):
-                chunks.append(c)
-        if chunks:
-            return " ".join(chunks)[:MAX_TEXT_LEN]
-    except Exception:
-        pass
-    try:
-        s = b.decode("latin1")
-        chunks = [c.strip() for c in re.findall(r"[\u4e00-\u9fff]|[a-zA-Z0-9 .,;:!?]+", s)
+    chunks = []
+    for value in _WECOM_TEXT_RE.findall(b.decode("utf-8", "ignore")):
+        c = value.strip()
+        if not c or re.fullmatch(r"[0-9a-fA-F]{16,}", c):
+            continue
+        if len(c) >= 3 or len(b) <= 32 or any("\u4e00" <= ch <= "\u9fff" for ch in c):
+            chunks.append(c)
+    if not chunks:
+        chunks = [c.strip() for c in re.findall(r"[a-zA-Z0-9 .,;:!?]+", b.decode("latin1"))
                   if c.strip() and (len(c.strip()) >= 3 or len(b) <= 32)
                   and not re.fullmatch(r"[0-9a-fA-F]{16,}", c.strip())]
-        if chunks:
-            return " ".join(chunks)[:MAX_TEXT_LEN]
-    except Exception:
-        pass
-    return ""
+    return " ".join(chunks)[:MAX_TEXT_LEN]
 
 
 class WeComStore:
@@ -790,13 +830,18 @@ class WeComStore:
         if not self.available:
             return
         try:
-            self.msg = sqlite3.connect(f"file:{WECOM_MSG_DB}?mode=ro", uri=True)
+            self.msg = _open_reader(WECOM_MSG_DB)
+            names = {r[0] for r in self.msg.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.message_tables = [t for t in WECOM_MSG_TABLES if t in names]
+            if not self.message_tables:
+                self.available = False
+                return
         except sqlite3.Error:
             self.available = False
             return
         if os.path.exists(WECOM_USER_DB):
             try:
-                self.ct = sqlite3.connect(f"file:{WECOM_USER_DB}?mode=ro", uri=True)
+                self.ct = _open_reader(WECOM_USER_DB)
                 try:
                     for uid, name, real, acct, corp in self.ct.execute(
                             "SELECT id, name, real_name, account, external_corp_name FROM user_table"):
@@ -820,7 +865,7 @@ class WeComStore:
                 self.ct = None
         if os.path.exists(WECOM_SESSION_DB):
             try:
-                self.ss = sqlite3.connect(f"file:{WECOM_SESSION_DB}?mode=ro", uri=True)
+                self.ss = _open_reader(WECOM_SESSION_DB)
                 try:
                     for cid, name, last_t, last_id in self.ss.execute(
                             "SELECT id, name, last_message_time, last_message_id "
@@ -864,6 +909,11 @@ class WeComStore:
                     break
         except OSError:
             pass
+
+    def close(self):
+        for db in (self.ss, self.ct, self.msg):
+            if db is not None:
+                db.close()
 
     # ---------------- 映射 ----------------
     @staticmethod
@@ -912,13 +962,12 @@ class WeComStore:
 
     def list_chats(self, limit=100):
         if not self.available:
-            return {"error": "企业微信明文库不可用（plain_wecom/message.db 不存在）。"
-                             "先提取密钥: sudo python3 tools/wecom_key_extract.py"}
+            return {"error": "企业微信可读库不可用。"}
         out = []
         # 从 message 表聚合会话消息数 + 最后时间
         counts, lasts = {}, {}
         try:
-            for tbl in WECOM_MSG_TABLES:
+            for tbl in self.message_tables:
                 for cid, cnt, last_t in self.msg.execute(
                         f'SELECT conversation_id, COUNT(*), MAX(send_time) FROM "{tbl}" GROUP BY conversation_id'):
                     counts[cid] = counts.get(cid, 0) + (cnt or 0)
@@ -940,14 +989,14 @@ class WeComStore:
     def _query_msgs(self, conversation_id, limit=50, before=None, content_type=None):
         """三个消息表合并查询，按 sequence 倒序。"""
         rows = []
-        for tbl in WECOM_MSG_TABLES:
+        for tbl in self.message_tables:
             q = (f'SELECT message_id, server_id, sequence, sender_id, conversation_id, '
                  f'content_type, send_time, flag, content FROM "{tbl}" WHERE conversation_id = ?')
             args = [conversation_id]
             if content_type is not None:
                 q += " AND content_type = ?"
                 args.append(content_type)
-            if before:
+            if before is not None:
                 q += " AND send_time < ?"
                 args.append(before)
             q += " ORDER BY sequence DESC LIMIT ?"
@@ -963,7 +1012,7 @@ class WeComStore:
         if not self.available:
             return {"error": "企业微信明文库不可用"}
         before_ts = parse_time(before)
-        before_s = before_ts if before_ts else None
+        before_s = before_ts
         msgs = []
         for r in self._query_msgs(conversation_id, limit, before_s):
             (mid, sid, seq, sender, cid, ct, send_t, flag, content) = r
@@ -998,13 +1047,13 @@ class WeComStore:
             return {"error": "企业微信明文库不可用"}
         pool = []
         try:
-            for tbl in WECOM_MSG_TABLES:
+            for tbl in self.message_tables:
                 rows = self.msg.execute(
                     f'SELECT message_id, server_id, sequence, sender_id, conversation_id, '
                     f'content_type, send_time, flag, content FROM "{tbl}" '
-                    f'ORDER BY send_time DESC LIMIT ?', (limit * 3,)).fetchall()
+                    f'ORDER BY send_time DESC, sequence DESC LIMIT ?', (limit,)).fetchall()
                 for r in rows:
-                    (mid, sid, seq, sender, cid, ct, send_t, flag, content) = r
+                    (mid, _sid, seq, sender, cid, ct, send_t, _flag, content) = r
                     pool.append({
                         "message_id": mid, "sequence": seq,
                         "sender_id": sender, "sender": self.display_user(sender),
@@ -1025,25 +1074,25 @@ class WeComStore:
             return {"error": "企业微信明文库不可用"}
         found = []
         q = query
-        for tbl in WECOM_MSG_TABLES:
+        for tbl in self.message_tables:
             try:
                 for r in self.msg.execute(
                         f'SELECT message_id, server_id, sequence, sender_id, conversation_id, '
                         f'content_type, send_time, flag, content FROM "{tbl}" '
-                        f'WHERE instr(content, ?) > 0 ORDER BY send_time DESC LIMIT ?', (q, limit)):
-                    (mid, sid, seq, sender, cid, ct, send_t, flag, content) = r
+                        f'WHERE instr(content, ?) > 0 ORDER BY send_time DESC, sequence DESC LIMIT ?', (q, limit)):
+                    (mid, _sid, seq, sender, cid, ct, send_t, _flag, content) = r
                     found.append({
                         "message_id": mid, "sequence": seq,
                         "sender_id": sender, "sender": self.display_user(sender),
                         "conversation_id": cid, "chat_display": self.display_session(cid),
                         "kind": self.session_kind(cid),
                         "content_type": ct, "type_name": WECOM_MSG_TYPES.get(ct, f"type_{ct}"),
-                        "time": iso(send_t) if send_t else None,
+                        "time": iso(send_t) if send_t else None, "ts": send_t,
                         "content": self.render_content(ct, content),
                     })
             except sqlite3.Error:
                 pass
-        found.sort(key=lambda m: (m.get("time") or ""), reverse=True)
+        found.sort(key=lambda m: (m["ts"] or 0, m["sequence"] or 0), reverse=True)
         return found[:limit]
 
     def search_contacts(self, query, limit=30):
@@ -1081,10 +1130,10 @@ def _maybe_sync():
     if age <= SYNC_MAX_AGE:
         return None
     try:
-        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT], timeout=SYNC_TIMEOUT,
+        proc = subprocess.run(["/bin/bash", SYNC_SCRIPT], timeout=SYNC_TIMEOUT, check=False,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return proc.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 def _maybe_wecom_sync():
@@ -1099,10 +1148,10 @@ def _maybe_wecom_sync():
     if not os.path.exists(os.path.join(BRIDGE_DIR, "wecom_keys.json")):
         return None
     try:
-        subprocess.run(["/bin/bash", WECOM_SYNC_SCRIPT], timeout=SYNC_TIMEOUT,
+        subprocess.run(["/bin/bash", WECOM_SYNC_SCRIPT], timeout=SYNC_TIMEOUT, check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 # ---------------------------------------------------------------- send（UI 自动化）
@@ -1114,7 +1163,7 @@ def _maybe_wecom_sync():
 WECHAT_BUNDLE = "com.tencent.xinWeChat"
 SEND_MAX_LEN = 4000
 SEND_LOCK_FILE = os.path.join(BRIDGE_DIR, ".send.lock")
-SEND_AUDIT_LOG = os.path.join(BRIDGE_DIR, "send-audit.log")  # 只记时间/收件人/字数/结果，不记正文
+SEND_AUDIT_LOG = os.path.join(BRIDGE_DIR, "send-audit.log")  # 不记录目标、正文或窗口信息
 SEND_VERIFY_TIMEOUT = int(os.environ.get("WECHAT_SEND_VERIFY_TIMEOUT", "60"))
 # 搜索框可搜到的联系人类型：1 好友/公众号，2 群，5-7 企业微信联系人（3 是群里的陌生人，搜不到）
 SEND_SEARCHABLE_TYPES = (1, 2, 5, 6, 7)
@@ -1275,7 +1324,7 @@ def _run_send_jxa(cfg, timeout=60):
     full.update(cfg)
     try:
         r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-", json.dumps(full, ensure_ascii=False)],
-                           input=WECHAT_SEND_JXA, capture_output=True, text=True, timeout=timeout)
+                           input=WECHAT_SEND_JXA, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return {"ok": False, "stage": "ui", "error": "界面自动化超时"}
     out = (r.stdout or "").strip()
@@ -1342,18 +1391,19 @@ def _run_cli(args_list, timeout=150):
     """调用 wechat-cli4x，返回其 stdout 最后一行的 JSON；失败返回 {"error": ...}。"""
     try:
         r = subprocess.run([WECHAT_CLI] + list(args_list),
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return {"error": "wechat-cli4x 执行超时"}
-    except OSError as e:
-        return {"error": f"无法执行 wechat-cli4x（{WECHAT_CLI}）: {e}"}
-    out = (r.stdout or "").strip()
-    if not out:
-        return {"error": f"wechat-cli4x 无输出: {(r.stderr or '')[-300:]}"}
+    except (OSError, UnicodeError):
+        return {"error": "window_tool_unavailable"}
+    # Never echo helper stderr or malformed output into the MCP transcript.
     try:
-        return json.loads(out.splitlines()[-1])
-    except json.JSONDecodeError:
-        return {"error": f"wechat-cli4x 输出不是 JSON: {out[-300:]}"}
+        value = json.loads(r.stdout.strip().splitlines()[-1])
+        if r.returncode == 0 and isinstance(value, dict):
+            return value
+    except (IndexError, ValueError):
+        pass
+    return {"error": "invalid_window_tool_response"}
 
 
 def _msg_body(content):
@@ -1361,16 +1411,16 @@ def _msg_body(content):
     return (z if z is not None else _as_text(content)).replace("\r\n", "\n").strip()
 
 
-def _find_sent(uname, text, since_ts):
+def _find_sent(uname, text, since_ts, previous_id=0):
     """在目标会话表里找本人 since_ts 之后发出、正文一致的消息；找不到返回 None。"""
     want = text.replace("\r\n", "\n").strip()
     table = "Msg_" + hashlib.md5(uname.encode("utf-8")).hexdigest()
-    con = sqlite3.connect(f"file:{MSG_DB}?mode=ro", uri=True)
+    con = _open_reader(MSG_DB)
     try:
         rows = con.execute(
             f'SELECT local_id, create_time, real_sender_id, message_content FROM "{table}" '
-            f'WHERE create_time >= ? ORDER BY create_time DESC, local_id DESC LIMIT 30',
-            (since_ts - 5,)).fetchall()
+            f'WHERE create_time >= ? AND local_id > ? ORDER BY create_time DESC, local_id DESC LIMIT 30',
+            (since_ts, previous_id)).fetchall()
     except sqlite3.OperationalError as e:
         if "no such table" in str(e):
             return None
@@ -1386,7 +1436,7 @@ def _find_sent(uname, text, since_ts):
 def _find_misdelivered(text, since_ts):
     """目标会话没找到时，扫全部会话看是否发错了地方。"""
     want = text.replace("\r\n", "\n").strip()
-    con = sqlite3.connect(f"file:{MSG_DB}?mode=ro", uri=True)
+    con = _open_reader(MSG_DB)
     hits = []
     try:
         names = {}
@@ -1406,20 +1456,20 @@ def _find_misdelivered(text, since_ts):
     return hits
 
 
-def _verify_sent(uname, text, since_ts, timeout):
-    deadline = time.time() + max(0, timeout)
+def _verify_sent(uname, text, since_ts, timeout, previous_id=0):
+    deadline = time.monotonic() + max(0, timeout)
     last_err = None
     while True:
-        _maybe_sync()   # 有完全磁盘访问权限的环境会立即同步；否则靠 launchd 守护任务（30 秒一轮）
         try:
-            hit = _find_sent(uname, text, since_ts)
+            hit = _find_sent(uname, text, since_ts, previous_id)
             if hit:
                 return {"verified": True, **hit}
         except sqlite3.Error as e:   # sync 正在覆盖明文库时可能读到半截文件，下一轮重试
             last_err = str(e)
-        if time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(3)
+        time.sleep(min(3, remaining))
     res = {"verified": False, "waited_s": timeout}
     if last_err:
         res["last_db_error"] = last_err
@@ -1432,15 +1482,30 @@ def _verify_sent(uname, text, since_ts, timeout):
     return res
 
 
-def _audit(entry):
+def _audit(when, chars, sent):
+    entry = {"time": iso(when), "chars": chars, "sent": sent}
     try:
-        with open(SEND_AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        with os.fdopen(os.open(SEND_AUDIT_LOG, flags, 0o600), "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(json.dumps(entry) + "\n")
     except OSError:
         pass
 
 
-def wechat_send_message(store, to, text, dry_run=False, verify_timeout=None, _stop_after=None):
+def _send_busy():
+    # A flock is released on close, but its file can remain forever.
+    try:
+        with os.fdopen(os.open(SEND_LOCK_FILE, os.O_RDONLY | os.O_NOFOLLOW), "r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def wechat_send_message(store, to, text, dry_run=True, verify_timeout=None):
     if not isinstance(text, str) or not text.strip():
         return {"sent": False, "error": "text 不能为空"}
     if len(text) > SEND_MAX_LEN:
@@ -1448,60 +1513,49 @@ def wechat_send_message(store, to, text, dry_run=False, verify_timeout=None, _st
     target = _resolve_send_target(store, to)
     if "username" not in target:
         return {"sent": False, **target}
-    if dry_run:
-        st = _run_cli(["status"], timeout=30)
-        return {"sent": False, "dry_run": True, "target": target, **st,
-                "note": "dry_run 只解析收件人并检查微信进程和主窗口，没有操作界面"}
-    import fcntl
-    lock = open(SEND_LOCK_FILE, "w")
+    if dry_run is not False:
+        st = wechat_status()
+        return {**st, "sent": False, "dry_run": True, "target": target,
+                "note": "仅核对联系人和微信窗口状态，未切换会话或发送。"}
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    lock = os.fdopen(os.open(SEND_LOCK_FILE, flags, 0o600), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         lock.close()
         return {"sent": False, "error": "另一条消息正在发送，请稍后再试"}
     try:
+        table = store.tables.get(target["username"])
+        previous_id = 0
+        if table:
+            previous_id = store.msg.execute(f'SELECT max(local_id) FROM "{table}"').fetchone()[0] or 0
         since = int(time.time())
         # UI 驱动：wechat-cli4x send（搜索回车流 + 输入框粘贴 + 回车发送 + 回显校验）
         ui = _run_cli(["send", "--chat", target["keyword"], "--text", text,
                        "--request-id", str(since)], timeout=150)
-        result = {"target": target, "ui": ui}
+        result = {"target": target, "ui": ui, "retry": False}
         echo_ok = ui.get("result") == "local_echo_confirmed"
-        if ui.get("result") == "failed":
-            detail = ui.get("detail") or ""
-            if detail == "input_paste_failed":
-                result.update(sent=False, error="文本没能粘贴进输入框，已放弃发送（未按回车）")
-            elif detail == "search_box_focus_lost":
-                result.update(sent=False, error=("焦点验证失败：搜索词没有进入搜索框（可能你当时正在微信里操作），"
-                                                 "已中止且没有发送。残留文字已尝试清理，请检查微信输入框"))
-            elif detail == "header_verify_failed":
-                hdr = (ui.get("header") or "").strip()
-                result.update(sent=False, error=("打开会话校验失败（当前窗口标题不是目标会话，"
-                                                 f"疑似界面被其他操作干扰）。已中止且没有发送。{f'标题读到：{hdr}' if hdr else ''}"))
-            else:
-                result.update(sent=False, error=ui.get("detail") or ui.get("error") or "CLI 发送失败")
+        detail = ui.get("detail")
+        # A missing echo is reported as "failed" by some CLI versions after Return.
+        aborted = ("wechat_not_running", "no_window", "search_box_focus_lost", "screenshot_failed",
+                   "header_verify_failed", "open_failed", "input_paste_failed")
+        if ui.get("result") == "failed" and detail in aborted:
+            result.update(sent=False, error=detail)
         else:
-            vt = SEND_VERIFY_TIMEOUT if verify_timeout is None else int(verify_timeout)
-            if vt > 0:
-                v = _verify_sent(target["username"], text, since, vt)
-                result["verify"] = v
-                if echo_ok:
-                    # 界面回显已确认；落库只作复核
-                    result["sent"] = True
-                    if not v["verified"]:
-                        result["note"] = ("界面回显已确认发出，但本地库暂未确认到（同步延迟），"
-                                          "稍后可用 chat_history 复核")
-                elif v["verified"]:
-                    result["sent"] = True
-                else:
-                    result["sent"] = False
-                    result["error"] = ("未确认发出（界面无回显、库中未找到）。"
-                                       "可能已发出，请先用 read_screen 或 chat_history 核实，勿盲目重发")
+            timeout = SEND_VERIFY_TIMEOUT if verify_timeout is None else verify_timeout
+            if timeout > 0:
+                result["verify"] = _verify_sent(target["username"], text, since, timeout, previous_id)
+            verified = result.get("verify", {}).get("verified", False)
+            if result.get("verify", {}).get("found_in_other_chats"):
+                result.update(sent=None, error="send_outcome_unknown", hint="其他会话也出现了相同文本，请核实，勿重发。")
+            elif echo_ok or verified:
+                result.update(sent=True, delivery_verified=False)
+                if not verified:
+                    result["note"] = "界面已回显，本地库尚未确认。"
             else:
-                result["sent"] = echo_ok
-                result["note"] = "已点击发送，未等待落库确认"
-        _audit({"time": iso(since), "to": target["username"], "display": target["display"],
-                "chars": len(text), "stage": ui.get("result"), "sent": result.get("sent"),
-                "error": result.get("error")})
+                result.update(sent=None, error="send_outcome_unknown",
+                              hint="请先核对会话或本地记录，禁止自动重发。")
+        _audit(since, len(text), result["sent"])
         return result
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1509,32 +1563,46 @@ def wechat_send_message(store, to, text, dry_run=False, verify_timeout=None, _st
 
 # ---------------------------------------------------------------- MCP
 
+TIME_RANGE = {
+    "since": {"type": ["integer", "string"], "description": "起始时间（含）。本地日期、ISO 时间或 Unix 秒、毫秒"},
+    "before": {"type": ["integer", "string"], "description": "截止时间（不含），格式同 since"},
+    "cursor": {"type": "string", "maxLength": 2048,
+               "description": "精确翻页，原样传回 next_cursor 并保留原筛选条件。同秒消息不会跳过。"},
+}
+PAGED = {"type": "boolean", "default": False,
+         "description": "true 返回 messages、has_more、next_cursor 和未解码计数。默认返回数组。"}
+CHAT = {"type": "string", "description": "会话 wxid、备注、昵称或微信号。歧义时请用 wxid。"}
+
 TOOLS = [
     {
         "name": "list_chats",
-        "description": "列出微信会话清单（按消息数排序），含显示名、是否群聊、消息数、最后消息时间",
+        "description": "列出微信会话，含显示名、是否群聊、消息数、最后消息时间。",
         "inputSchema": {"type": "object", "properties": {
+            "order": {"type": "string", "enum": ["count", "recent"], "default": "count",
+                      "description": "count 按消息数，recent 按最近活跃时间"},
             "limit": {"type": "integer", "description": "最多返回的会话数，默认 200"}}},
     },
     {
         "name": "recent_messages",
-        "description": "跨所有会话的最新消息流（按时间倒序），可配合 before 翻页",
+        "description": "跨会话最新消息流，按时间倒序。支持日期范围和精确分页。",
         "inputSchema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "条数，默认 20"},
-            "before": {"type": "string", "description": "只返回该时间之前的消息，格式 YYYY-MM-DD HH:MM:SS 或 unix 秒"}}},
+            **TIME_RANGE, "paged": PAGED,
+            "limit": {"type": "integer", "description": "条数，默认 20"}}},
     },
     {
         "name": "chat_history",
-        "description": "指定会话的聊天记录（按时间倒序分页）。chat 可为 wxid 或备注/昵称",
+        "description": "指定会话的聊天记录，按时间倒序。用 around_id 查看搜索命中前后的上下文。",
         "inputSchema": {"type": "object", "required": ["chat"], "properties": {
-            "chat": {"type": "string", "description": "会话 wxid 或显示名"},
-            "limit": {"type": "integer", "description": "条数，默认 50"},
-            "before": {"type": "string", "description": "翻页游标：上一页返回的 next_before，或时间字符串"}}},
+            **TIME_RANGE, "chat": CHAT,
+            "around_id": {"type": "integer", "minimum": 1,
+                          "description": "同一会话中的消息 id，含该条。不可与时间条件或 cursor 同用。"},
+            "limit": {"type": "integer", "description": "条数，默认 50"}}},
     },
     {
         "name": "search_messages",
-        "description": "全文搜索聊天消息内容（LIKE 匹配，按时间倒序）",
+        "description": "微信消息全文检索。可按会话和日期筛选，按时间倒序。忽略大小写，% 和 _ 按字面匹配。",
         "inputSchema": {"type": "object", "required": ["query"], "properties": {
+            **TIME_RANGE, "chat": CHAT, "paged": PAGED,
             "query": {"type": "string", "description": "搜索关键词"},
             "limit": {"type": "integer", "description": "条数，默认 30"}}},
     },
@@ -1549,31 +1617,28 @@ TOOLS = [
         "name": "chat_media",
         "description": "列出指定会话的媒体消息（图片/视频/文件），每条附本地导出路径。path 非空即可用本机工具读取该文件",
         "inputSchema": {"type": "object", "required": ["chat"], "properties": {
-            "chat": {"type": "string", "description": "会话 wxid 或显示名"},
-            "type": {"type": "string", "description": "all|image|video|file，默认 all"},
-            "limit": {"type": "integer", "description": "条数，默认 30"},
-            "before": {"type": "string", "description": "翻页游标：上一页返回的 next_before"}}},
+            **TIME_RANGE, "chat": CHAT,
+            "type": {"type": "string", "enum": ["all", "image", "video", "file"], "default": "all"},
+            "limit": {"type": "integer", "description": "条数，默认 30"}}},
     },
     {
         "name": "get_media",
         "description": "按 local_id 取单条媒体消息（图片/视频/文件）的本地路径，供后续读取文件内容",
         "inputSchema": {"type": "object", "required": ["chat", "local_id"], "properties": {
             "chat": {"type": "string", "description": "会话 wxid 或显示名"},
-            "local_id": {"type": "integer", "description": "chat_media/chat_history 返回的 local_id"}}},
+            "local_id": {"type": "integer", "minimum": 1, "description": "chat_media/chat_history 返回的 local_id"}}},
     },
     {
         "name": "wechat_send_message",
-        "description": ("用本机微信客户端给一个联系人或群发送一条文本消息（wechat-cli4x 驱动：激活微信窗口、搜索会话回车打开、"
-                        "粘贴正文并回车发送，回显+本地库双重确认）。"
-                        "仅用于用户明确要求发送时调用：发送前先向用户复述收件人和正文并得到确认；"
-                        "不要自行决定发送，不要群发或批量发。收件人必须精确匹配（wxid/备注/昵称/微信号），"
-                        "有歧义或搜索会撞名时会拒绝。发送后查本地库确认落库（sent=true 才算确认发出）。"
-                        "可先用 dry_run=true 只检查收件人解析和微信状态"),
+        "description": ("给单个联系人或群发送纯文本。默认只预检收件人和微信状态。"
+                        "只有用户明确确认了收件人和全文才可传 dry_run=false。"
+                        "同名或冲突会中止。sent=null 代表结果未知，须先核实，禁止自动重发。"
+                        "本地回显和落库均不代表对方已读。"),
         "inputSchema": {"type": "object", "required": ["to", "text"], "properties": {
             "to": {"type": "string", "description": "收件人：username（wxid / xxx@chatroom / filehelper）或完整备注名/昵称/微信号；文件传输助手可写「文件传输助手」"},
             "text": {"type": "string", "description": "消息正文（纯文本，可多行，最多 4000 字）"},
-            "dry_run": {"type": "boolean", "description": "true 时只解析收件人并检查微信状态，不操作界面，默认 false"},
-            "verify_timeout": {"type": "integer", "description": "发送后等待本地库确认的秒数，默认 60，0 表示不等待"}}},
+            "dry_run": {"type": "boolean", "default": True, "description": "默认仅预检。用户确认后显式传 false 才实际发送。"},
+            "verify_timeout": {"type": "integer", "minimum": 0, "maximum": 120, "description": "发送后等待本地库确认的秒数，默认 60，0 表示不等待"}}},
     },
     {
         "name": "wechat_status",
@@ -1600,7 +1665,7 @@ TOOLS = [
         "inputSchema": {"type": "object", "required": ["conversation_id"], "properties": {
             "conversation_id": {"type": "string", "description": "会话 ID，见 wecom_list_chats"},
             "limit": {"type": "integer", "description": "条数，默认 50"},
-            "before": {"type": "string", "description": "翻页游标：上一页返回的 next_before，或时间字符串"}}},
+            "before": TIME_RANGE["before"]}},
     },
     {
         "name": "wecom_recent_messages",
@@ -1610,7 +1675,7 @@ TOOLS = [
     },
     {
         "name": "wecom_search_messages",
-        "description": "全文搜索企业微信聊天消息内容（LIKE 匹配，按时间倒序）",
+        "description": "按字面检索企业微信消息，按时间倒序。",
         "inputSchema": {"type": "object", "required": ["query"], "properties": {
             "query": {"type": "string", "description": "搜索关键词"},
             "limit": {"type": "integer", "description": "条数，默认 30"}}},
@@ -1643,7 +1708,19 @@ SCREEN_TOOLS = [
     },
 ]
 SCREEN_NAMES = {t["name"] for t in SCREEN_TOOLS}
-TOOL_NAMES = {t["name"] for t in TOOLS}
+TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
+for _tool in TOOLS:
+    _schema = _tool["inputSchema"]
+    _schema["additionalProperties"] = False
+    for _key, _spec in _schema["properties"].items():
+        if _key == "limit":
+            _spec.update(minimum=1, maximum=50 if _tool["name"] == "wechat_read_screen" else 500)
+        elif _spec["type"] == "string":
+            _spec.setdefault("minLength", 1)
+            _spec.setdefault("maxLength", SEND_MAX_LEN if _key == "text" else 512)
+    if _tool["name"] not in ("wechat_send_message", "wechat_read_screen"):
+        _tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
+
 SCREEN_HINTS = {
     "wechat_not_running": "请启动 Mac 微信并登录。",
     "no_window": "请在当前桌面显示微信主窗口，解除最小化。",
@@ -1661,6 +1738,7 @@ def wechat_status():
     state = st.get("state", "cli_error")
     status = {
         "mode": "screen_only" if SCREEN_ONLY else "full",
+        "version": VERSION,
         "cli_ok": "error" not in st,
         "state": state,
         "wechat_running": st.get("wechat_running", state == "ready"),
@@ -1685,7 +1763,7 @@ def wechat_status():
         "db_missing": [os.path.basename(f) for f in (MSG_DB, CONTACT_DB) if not os.path.isfile(f)],
         "db_synced_seconds_ago": sync_age,
         "db_path": MSG_DB,
-        "send_busy": os.path.exists(SEND_LOCK_FILE),
+        "send_busy": _send_busy(),
     }
 
 
@@ -1699,92 +1777,122 @@ def wechat_read_screen(chat=None, limit=12):
     return result
 
 
-def _call_tool(name, args, store, wecom=None):
-    fn = {
-        "list_chats": lambda: store.list_chats(args.get("limit", 200)),
-        "recent_messages": lambda: store.recent_messages(args.get("limit", 20), args.get("before")),
-        "chat_history": lambda: store.chat_history(args.get("chat"), args.get("limit", 50), args.get("before")),
-        "search_messages": lambda: store.search_messages(args.get("query"), args.get("limit", 30)),
-        "search_contacts": lambda: store.search_contacts(args.get("query"), args.get("limit", 30)),
-        "chat_media": lambda: store.chat_media(args.get("chat"), args.get("type", "all"),
-                                              args.get("limit", 30), args.get("before")),
-        "get_media": lambda: store.get_media(args.get("chat"), args.get("local_id")),
-        "wechat_send_message": lambda: wechat_send_message(
-            store, args.get("to"), args.get("text"), bool(args.get("dry_run", False)),
-            args.get("verify_timeout")),
-        "wechat_status": lambda: wechat_status(),
-        "wechat_read_screen": lambda: wechat_read_screen(args.get("chat"), args.get("limit", 12)),
-        "wecom_list_chats": lambda: (wecom or WeComStore()).list_chats(args.get("limit", 100)),
-        "wecom_chat_history": lambda: (wecom or WeComStore()).chat_history(
-            args.get("conversation_id"), args.get("limit", 50), args.get("before")),
-        "wecom_recent_messages": lambda: (wecom or WeComStore()).recent_messages(args.get("limit", 20)),
-        "wecom_search_messages": lambda: (wecom or WeComStore()).search_messages(
-            args.get("query"), args.get("limit", 30)),
-        "wecom_search_contacts": lambda: (wecom or WeComStore()).search_contacts(
-            args.get("query"), args.get("limit", 30)),
-    }.get(name)
-    if fn is None:
-        return {"error": f"unknown tool: {name}"}
-    try:
-        return fn()
-    except Exception as e:
-        return {"error": f"{type(e).__name__}: {e}"}
+def _validate(name, args):
+    schema = TOOL_SCHEMAS[name]
+    props = schema["properties"]
+    if not isinstance(args, dict):
+        raise TypeError("invalid_arguments")
+    if set(args) - props.keys() or set(schema.get("required", ())) - args.keys():
+        raise ValueError("unexpected_or_missing_argument")
+    for key, value in args.items():
+        spec = props[key]
+        kind = spec["type"]
+        if key in ("since", "before"):
+            if value is None:
+                raise ValueError("invalid_time")
+            parse_time(value)
+        elif kind == "string":
+            if (not isinstance(value, str) or not value.strip() or "\0" in value
+                    or len(value) > spec["maxLength"] or ("enum" in spec and value not in spec["enum"])):
+                raise ValueError("invalid_" + key)
+        elif kind == "integer":
+            if type(value) is not int or not spec.get("minimum", 0) <= value <= spec.get("maximum", 2**63 - 1):
+                raise ValueError("invalid_" + key)
+        elif kind == "boolean" and type(value) is not bool:
+            raise ValueError("invalid_" + key)
+    if "since" in args and "before" in args and parse_time(args["since"]) >= parse_time(args["before"]):
+        raise ValueError("invalid_time_range")
+    if "around_id" in args and set(args).intersection(TIME_RANGE):
+        raise ValueError("around_id_with_range")
+    parse_cursor(args.get("cursor"))
 
-# ---------------------------------------------------------------- main
 
 def call_tool(name, args):
     if PORTABLE is not None:
-        return PORTABLE.call(name, args)
-    if not isinstance(name, str) or name not in (SCREEN_NAMES if SCREEN_ONLY else TOOL_NAMES):
+        result = PORTABLE.call(name, args)
+        if name == "wechat_status":
+            result["version"] = VERSION
+        return result
+    if not isinstance(name, str) or name not in (SCREEN_NAMES if SCREEN_ONLY else TOOL_SCHEMAS):
         return {"error": "当前模式不提供该工具。"}
-    if not isinstance(args, dict):
-        return {"error": "工具参数必须是 JSON 对象。"}
-    if SCREEN_ONLY:
-        allowed = {"limit"} if name == "wechat_read_screen" else set()
-        if set(args) - allowed:
-            return {"error": "窗口只读模式只能读取手动打开的会话，不接受 chat 或其他未列出的参数。"}
-        limit = args.get("limit", 12)
-        if type(limit) is not int or not 1 <= limit <= 50:
-            return {"error": "limit 必须是 1 到 50 之间的整数。"}
-    # Both UI tools must work before the first sync, even in full mode.
-    if name in SCREEN_NAMES:
-        return _call_tool(name, args, None)
-    if name.startswith("wecom_"):
-        _maybe_wecom_sync()
-        return _call_tool(name, args, None, WeComStore())
-    _maybe_sync()
     try:
-        store = Store()
-    except (RuntimeError, sqlite3.Error, OSError) as e:
-        return {"error": str(e)}
-    return _call_tool(name, args, store)
+        if SCREEN_ONLY and isinstance(args, dict) and "chat" in args:
+            raise ValueError("窗口只读模式只能读取手动打开的会话，不接受 chat。")
+        _validate(name, args)
+        if name == "wechat_status":
+            return wechat_status()
+        if name == "wechat_read_screen":
+            if SCREEN_ONLY:
+                return wechat_read_screen(**args)
+            from full_mode import ui_lock
+            with ui_lock():
+                return wechat_read_screen(**args)
+        if name.startswith("wecom_"):
+            _maybe_wecom_sync()
+            with closing(WeComStore()) as store:
+                return getattr(store, name[6:])(**args)
+        if name != "wechat_send_message" or not args.get("dry_run", True):
+            _maybe_sync()
+        with closing(Store()) as store:
+            if name == "wechat_send_message":
+                if args.get("dry_run", True):
+                    return wechat_send_message(store, **args)
+                from full_mode import ui_lock
+                with ui_lock():
+                    return wechat_send_message(store, **args)
+            if name == "chat_media":
+                args = dict(args)
+                args["mtype"] = args.pop("type", "all")
+            return getattr(store, name)(**args)
+    except (ValueError, RuntimeError, TypeError) as exc:
+        return {"error": str(exc)}
+    except (sqlite3.Error, OSError) as exc:
+        return {"error": type(exc).__name__, "hint": "请检查本地可读库是否就绪，或用 wechat_status 核实状态。"}
+
+
+def rpc_error(rid, code, message):
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+
+PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
 def handle(req):
-    method = req.get("method")
-    rid = req.get("id")
-    if method == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "wechat-bridge", "version": "3.2.0"}}}
-    if method == "notifications/initialized":
+    if (not isinstance(req, dict) or req.get("jsonrpc") != "2.0"
+            or not isinstance(req.get("method"), str)):
+        return rpc_error(None, -32600, "invalid request")
+    # Notifications have no reply and must never run a tool.
+    if "id" not in req:
         return None
-    if method == "tools/list":
+    rid = req["id"]
+    if type(rid) not in (str, int):
+        return rpc_error(None, -32600, "invalid request id")
+    method = req["method"]
+    params = req.get("params", {})
+    if not isinstance(params, dict):
+        return rpc_error(rid, -32602, "invalid params")
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        result = {
+            "protocolVersion": requested if requested in PROTOCOLS else PROTOCOLS[-1],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "wechat-bridge", "version": VERSION}}
+    elif method == "tools/list":
         listing = PORTABLE_TOOLS if PORTABLE is not None else (SCREEN_TOOLS if SCREEN_ONLY else TOOLS)
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": listing}}
-    if method == "tools/call":
-        params = req.get("params")
-        if not isinstance(params, dict):
-            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid params"}}
-        result = call_tool(params.get("name"), params.get("arguments", {}))
-        body = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
-        if isinstance(result, dict) and "error" in result:
-            body["isError"] = True
-        return {"jsonrpc": "2.0", "id": rid, "result": body}
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": rid, "result": {}}
-    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}}
+        result = {"tools": listing}
+    elif method == "tools/call":
+        if not isinstance(params.get("name"), str):
+            return rpc_error(rid, -32602, "invalid params")
+        value = call_tool(params["name"], params.get("arguments", {}))
+        result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, separators=(",", ":"))}]}
+        if isinstance(value, dict) and "error" in value:
+            result["isError"] = True
+    elif method == "ping":
+        result = {}
+    else:
+        return rpc_error(rid, -32601, "method not found")
+    return {"jsonrpc": "2.0", "id": rid, "result": result}
+
 
 def main():
     global SCREEN_ONLY, WECHAT_CLI, PORTABLE, PORTABLE_TOOLS
@@ -1795,36 +1903,32 @@ def main():
     options = parser.parse_args()
     SCREEN_ONLY = options.screen_only
     if options.full:
-        sys.path.insert(0, BRIDGE_DIR)  # -I excludes the script directory.
-        from full_mode import FullMode, TOOLS as portable_tools
-        from history_source import decode_frame
-        def snapshot_text(raw, kind, needle):
-            # Search the entire decoded text, even if the display excerpt is truncated.
-            if isinstance(raw, bytes) and ZSTD_MAGIC in raw:
-                raw = decode_frame(raw)
-                if raw is None:
-                    return "[未解码的压缩消息]", not needle, False
-            text = _as_text(raw)
-            excerpt = clean_content(text, kind)
-            match = not needle or needle in text.casefold() or needle in excerpt.casefold()
-            return excerpt, match, True
-        PORTABLE = FullMode(BUNDLED_CLI, snapshot_text)
+        from full_mode import TOOLS as portable_tools
+        from full_mode import FullMode
+        PORTABLE = FullMode(BUNDLED_CLI, searchable)
         PORTABLE_TOOLS = portable_tools
     if SCREEN_ONLY:
         # Bypass existing installations and their user-specific paths.
         WECHAT_CLI = BUNDLED_CLI
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
+    for line in sys.stdin.buffer:
+        if not line.strip():
             continue
         try:
             req = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        resp = handle(req)
+        except (ValueError, RecursionError):
+            resp = rpc_error(None, -32700, "parse error")
+        else:
+            try:
+                resp = handle(req)
+            except Exception:  # noqa: BLE001 - isolate each request without logging private data
+                # A bad record or helper must not terminate the session or leak private data.
+                rid = req.get("id") if isinstance(req, dict) else None
+                resp = rpc_error(rid, -32603, "internal error")
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            data = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
+            sys.stdout.buffer.write(data.encode("utf-8", "backslashreplace") + b"\n")
+            sys.stdout.buffer.flush()
+
 
 if __name__ == "__main__":
     main()

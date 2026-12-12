@@ -1,0 +1,299 @@
+"""Regression tests for the original 15-tool profile. No personal data or WeChat needed."""
+
+import fcntl
+import json
+import os
+import random
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import server
+from message_query import Source, cursor_for, newest, parse_cursor
+
+
+def rpc(name, **args):
+    return {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": name, "arguments": args}}
+
+
+class LocalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        root = home / "测试 # ? %"
+        root.mkdir()
+        self.root = root
+        self.msg = root / "message_0.db"
+        self.ct = root / "contact.db"
+        self.log = root / "events.log"
+        self.lock = root / "send.lock"
+        self.params = patch.multiple(server, PLAIN_DIR=str(root), MSG_DB=str(self.msg),
+                                     CONTACT_DB=str(self.ct), SEND_LOCK_FILE=str(self.lock),
+                                     SEND_AUDIT_LOG=str(self.log), WECHAT_CLI=str(home / "unused"))
+        self.params.start()
+        self.addCleanup(self.params.stop)
+        self.environment = patch.dict(os.environ, HOME=str(home))
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        # No test may trigger real UI events or syncs, even on failure.
+        for attr in ("_maybe_sync", "_maybe_wecom_sync", "_run_cli"):
+            m = patch.object(server, attr)
+            setattr(self, attr, m.start())
+            self.addCleanup(m.stop)
+        self._run_cli.return_value = {"state": "ready", "wechat_running": True}
+        self.execute(self.ct, [
+            ("CREATE TABLE contact(username,remark,nick_name,alias,local_type,delete_flag)", ()),
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("a", "甲", "Alpha", "100%")),
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("b", "甲乙", "Beta", "a_b")),
+            ("INSERT INTO contact VALUES(?,?,?,?,2,0)", ("g@chatroom", "群", "Group", "c")),
+            ("INSERT INTO contact VALUES(?,?,?,?,1,0)", ("author", "作者", "匿名", "")),
+        ])
+        self.table = server.Store._table
+        statements = [("CREATE TABLE Name2Id(user_name,is_session)", ())]
+        for uid, name in [(3, "me"), (4, "a"), (5, "b"), (6, "g@chatroom"), (7, "author")]:
+            statements.append(("INSERT INTO Name2Id(rowid,user_name,is_session) VALUES(?,?,?)",
+                               (uid, name, 0 if uid in (3, 7) else 1)))
+            if uid in (4, 5, 6):
+                statements.append(((f'CREATE TABLE "{self.table(name)}"('
+                                   'local_id INTEGER PRIMARY KEY,local_type,sort_seq,real_sender_id,'
+                                   'create_time,message_content,packed_info_data)'), ()))
+        self.execute(self.msg, statements)
+        self.add("a", [(1, 200, "early"), (2, 300, "100% actual"), (3, 300, "Straße"),
+                       (4, 300, "needle"), (5, 100, "older despite id")])
+        self.add("b", [(2, 300, "NEEDLE"), (4, 300, "needle"), (5, 305, "A_B")])
+        self.add("g@chatroom", [(4, 300, "author:\nneedle")], sender=7)
+        server.Store._last_stats = (None, {})
+        server.Store._hits.clear()
+
+    @staticmethod
+    def execute(path, statements):
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                for sql, args in statements:
+                    db.execute(sql, args)
+        finally:
+            db.close()
+
+    def add(self, chat, entries, kind=1, sender=4, path=None):
+        self.execute(path or self.msg, [
+            (f'INSERT INTO "{self.table(chat)}" VALUES(?,?,?,?,?,?,NULL)',
+             (ident, kind, ident * 1000, sender, ts, body)) for ident, ts, body in entries])
+
+    def call(self, name, **args):
+        result = server.handle(rpc(name, **args))["result"]
+        data = json.loads(result["content"][0]["text"])
+        self.assertFalse(result.get("isError"), data)
+        return data
+
+    def test_literal_casefold_and_scoped_results(self):
+        search = lambda q, **params: self.call("search_messages", query=q, **params)
+        self.assertEqual([m["id"] for m in search("%")], [2])
+        self.assertEqual([m["id"] for m in search("_")], [5])
+        self.assertEqual([m["id"] for m in search("STRASSE")], [3])
+        self.assertEqual([m["chat"] for m in search("needle", chat="Alpha")], ["a"])
+        self.assertEqual([m["chat"] for m in search("needle", chat="甲")], ["a"])
+        self.assertEqual(search("needle", since=300, before="301")[0]["sender"], "作者")
+        self.assertEqual(search("needle", chat="群")[0]["content"], "needle")
+        self.assertEqual(search("needle", before=300), [])
+        self.assertEqual(search("needle", since=301), [])
+        self.assertEqual([m["username"] for m in self.call("search_contacts", query="_")], ["b"])
+        self.assertEqual(self.call("list_chats", order="recent")[0]["username"], "b")
+
+    def test_compressed_text_long_match_and_reply(self):
+        frame = bytes.fromhex("28b52ffd04586100007a7374643a6b6579776f72643da7d586")
+        self.add("a", [(6, 401, frame), (7, 402, frame[:9]), (8, 403, "ß" * 2300 + "endMARK")])
+        self.add("b", [(6, 404, "<appmsg><type>6</type><title>A&amp;B.zip</title></appmsg>")], kind=49)
+        with patch.object(server, "decode_frame",
+                          side_effect=lambda data: "zstd:keyword" if data == frame else None):
+            page = self.call("search_messages", query="KEYWORD", paged=True)
+            self.assertEqual(page["undecoded_scanned"], 1)
+            self.assertEqual([r["id"] for r in page["messages"]], [6])
+            found = self.call("search_messages", query="endmark")[0]["content"]
+            self.assertIn("endMARK", found)
+            self.assertLessEqual(len(found), server.MAX_TEXT_LEN)
+            self.assertEqual(self.call("search_messages", query="A&B.zip")[0]["content"], "[文件] A&B.zip")
+            self.assertEqual(self.call("chat_history", chat="a")["undecoded_scanned"], 1)
+
+    def test_cursor_walk_all_ties(self):
+        for name, args, expected in [
+            ("recent_messages", {"paged": True}, 9),
+            ("search_messages", {"query": "needle", "paged": True}, 4),
+            ("chat_history", {"chat": "a"}, 5)
+        ]:
+            with self.subTest(tool=name):
+                results = []
+                for i in range(10):
+                    page = self.call(name, limit=1, **args)
+                    self.assertEqual(page["has_more"], bool(page["next_cursor"]))
+                    results.extend((m["ts"], m["id"], m["chat"]) for m in page["messages"])
+                    if not page["has_more"]:
+                        break
+                    args["cursor"] = page["next_cursor"]
+                self.assertEqual(len(results), expected)
+                self.assertEqual(results, sorted(set(results), reverse=True))
+
+    def test_media_pagination_and_history_context(self):
+        self.add("a", [(7, 301, ""), (8, 301, ""), (9, 301, "")], kind=3)
+        page = self.call("chat_media", chat="a", limit=2, type="image")
+        self.assertEqual([m["local_id"] for m in page["media"]], [9, 8])
+        more = self.call("chat_media", chat="a", limit=2, type="image", cursor=page["next_cursor"])
+        self.assertEqual([m["local_id"] for m in more["media"]], [7])
+        self.assertIsNone(more["next_cursor"])
+        self.assertFalse(self.call("get_media", chat="a", local_id=7)["available"])
+        window = self.call("chat_history", chat="a", limit=3, around_id=2)
+        self.assertEqual([m["id"] for m in window["messages"]], [3, 2, 1])
+
+    def test_search_cache_invalidated_on_atomic_replacement(self):
+        self.assertEqual(self.call("search_messages", query="unique"), [])
+        self.assertEqual(self.call("list_chats", order="recent")[0]["username"], "b")
+        replacement = self.root / "next.db"
+        replacement.write_bytes(self.msg.read_bytes())
+        self.add("a", [(10, 500, "unique")], path=replacement)
+        os.replace(replacement, self.msg)
+        self.assertEqual(self.call("search_messages", query="unique")[0]["id"], 10)
+        self.assertEqual(self.call("list_chats", order="recent")[0]["username"], "a")
+        self.assertEqual(self.call("recent_messages", limit=1)[0]["ts"], 500)
+        self.assertNotIn("unique", repr(server.Store._hits))
+
+    def test_wal_changes_bypass_cache(self):
+        db = sqlite3.connect(self.msg)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            self.assertEqual(self.call("search_messages", query="unique"), [])
+            self.add("a", [(7, 600, "unique")])
+            self.assertEqual(self.call("search_messages", query="unique")[0]["id"], 7)
+        finally:
+            db.close()
+
+    def test_narrow_output_and_reader_closure(self):
+        with patch.object(server.Store, "render", autospec=True, side_effect=server.Store.render) as render:
+            self.call("recent_messages", limit=2)
+            self.assertEqual(render.call_count, 2)
+            store = render.call_args.args[0]
+            for db in (store.msg, store.ct):
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    db.execute("SELECT 1")
+
+    def test_invalid_args_rejected_before_io(self):
+        for params in [{"limit": 0}, {"limit": -1}, {"limit": True}, {"limit": 501},
+                       {"since": "last Friday"}, {"since": 5, "before": 5}, {"before": None},
+                       {"cursor": "bogus"}, {"cursor": "WzEsMiwzLDRd"}, {"chat": "    "},
+                       {"chat": "a", "around_id": 1, "before": 305}, {"unexpected": True}]:
+            self.assertIn("error", server.call_tool("chat_history", {"chat": "a", **params}))
+        invalid = [{"text": "test", "to": "Beta", "dry_run": v} for v in (0, "false", None)]
+        for args in invalid:
+            self.assertIn("error", server.call_tool("wechat_send_message", args))
+        self.assertIn("error", server.call_tool("search_messages", {}))
+        self._maybe_sync.assert_not_called()
+        self._run_cli.assert_not_called()
+
+    def test_dry_run_default_and_lock_probe(self):
+        self.lock.touch()
+        st = self.call("wechat_send_message", to="Beta", text="test")
+        self.assertTrue(st["dry_run"])
+        self.assertFalse(st["sent"])
+        self.assertFalse(st["send_busy"])
+        self._run_cli.assert_called_once_with(["status"], timeout=30)
+        self._maybe_sync.assert_not_called()
+        with self.lock.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(self.call("wechat_status")["send_busy"])
+        self.assertFalse(self.call("wechat_status")["send_busy"])
+        self.assertFalse(self.log.exists())
+
+    def test_unknown_echo_never_retries_and_redacts_audit(self):
+        self._run_cli.return_value = {"result": "failed", "detail": "no_echo"}
+        res = server.call_tool("wechat_send_message",
+                               {"to": "Beta", "text": "sensitive", "dry_run": False, "verify_timeout": 0})
+        self.assertIsNone(res["sent"])
+        self.assertFalse(res["retry"])
+        self.assertEqual(self._run_cli.call_count, 1)
+        self.assertEqual(set(json.loads(self.log.read_text())), {"time", "chars", "sent"})
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        self.assertIsNone(server._find_sent("b", "NEEDLE", 300, previous_id=2))
+
+    def test_protocol_and_notifications(self):
+        req = rpc("wechat_send_message", to="Beta", text="test", dry_run=False)
+        del req["id"]
+        self.assertIsNone(server.handle(req))
+        self._run_cli.assert_not_called()
+        self._maybe_sync.assert_not_called()
+        for version in server.PROTOCOLS:
+            hello = server.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                   "params": {"protocolVersion": version}})
+            self.assertEqual(hello["result"]["protocolVersion"], version)
+        self.assertEqual(server.parse_time("2026-01-01T01:00:00+01:00"), server.parse_time("2026-01-01T00:00:00Z"))
+        self.assertEqual(server.parse_time(1700000000123), 1700000000)
+        self.assertEqual(server.parse_time("0"), 0)
+
+    def test_wecom_missing_middle_table(self):
+        path = self.root / "work.db"
+        statements = []
+        for n, tbl in enumerate(("message_table", "kf_message_tableV1"), start=1):
+            statements.extend([
+                ((f"CREATE TABLE {tbl}(message_id,server_id,sequence,sender_id,conversation_id,"
+                  "content_type,send_time,flag,content)"), ()),
+                (f"INSERT INTO {tbl} VALUES(?,1,?,1,'R:demo',1,100,0,'hello')", (n, n)),
+            ])
+        self.execute(path, statements)
+        with patch.multiple(server, WECOM_MSG_DB=str(path), WECOM_USER_DB=str(self.root / "u"),
+                            WECOM_SESSION_DB=str(self.root / "s")):
+            self.assertEqual(self.call("wecom_list_chats")[0]["msg_count"], 2)
+            self.assertEqual(self.call("wecom_recent_messages", limit=1)[0]["message_id"], 2)
+            self.assertEqual(self.call("wecom_search_messages", query="hello")[0]["message_id"], 2)
+            self.assertEqual(self.call("wecom_chat_history", conversation_id="R:demo")["count"], 2)
+
+    def test_query_cache_is_bounded_and_generation_specific(self):
+        with patch.object(server, "newest", wraps=server.newest) as measured:
+            for i in range(10):
+                self.call("search_messages", query=f"token-{i}")
+            self.call("search_messages", query="token-9")
+            self.assertEqual(measured.call_count, 10)
+            self.assertLessEqual(len(server.Store._hits), 8)
+            self.call("search_messages", query="token-0")
+            self.assertEqual(measured.call_count, 11)
+            self.call("search_messages", query="token-0", chat="a")
+            self.assertEqual(measured.call_count, 12)
+
+    def test_bad_line_does_not_break_stdio(self):
+        data = 'bad\n[]\n{"jsonrpc":"2.0","method":"notifications/cancelled"}\n'
+        data += '{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+        r = subprocess.run([sys.executable, "-IB", server.__file__], text=True, capture_output=True,
+                           input=data, timeout=5, check=True)
+        a, b, pong = [json.loads(row) for row in r.stdout.splitlines()]
+        self.assertEqual([a["error"]["code"], b["error"]["code"]], [-32700, -32600])
+        self.assertEqual(pong["id"], 9)
+
+
+class TopKTests(unittest.TestCase):
+    def test_randomized_equivalence_with_naive_sort(self):
+        rng = random.Random(12)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        sources, all_rows = [], []
+        for n in range(12):
+            table, shard, chat = "t" + str(n), str(n % 3), "chat" + str(n // 3)
+            db.execute(f"CREATE TABLE {table}(local_id INTEGER PRIMARY KEY,create_time,message_content,local_type)")
+            rows = [(i, rng.randrange(10), rng.choice(["match", "skip"]), 1) for i in range(1, 36)]
+            db.executemany(f"INSERT INTO {table} VALUES(?,?,?,?)", rows)
+            sources.append(Source(db, table, chat, shard, max(x[1] for x in rows)))
+            all_rows.extend(((ts, i, shard, chat), text) for i, ts, text, k in rows)
+        for n in range(60):
+            a, b = sorted(rng.sample(range(11), 2))
+            limit = rng.randint(1, 25)
+            boundary = rng.choice(all_rows)[0] if n % 2 else None
+            if boundary:
+                self.assertEqual(parse_cursor(cursor_for(boundary)), boundary)
+            match = (lambda text, _: text == "match") if n % 3 else None
+            expected = [k for k, text in all_rows if a <= k[0] < b
+                        and (not boundary or k < boundary) and (not match or match(text, 1))]
+            rng.shuffle(sources)
+            self.assertEqual(newest(sources, limit, a, b, boundary, match),
+                             sorted(expected, reverse=True)[:limit])

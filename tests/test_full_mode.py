@@ -3,14 +3,13 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,9 +22,9 @@ class FullTests(unittest.TestCase):
         self.repo = self.home / "new Mac 中文"
         (self.repo / "bin").mkdir(parents=True)
         (self.repo / "tools").mkdir()
-        for f in ("server.py", "full_mode.py", "history_source.py", "tools/install_screen.py", "install.sh"):
+        for f in ("server.py", "message_query.py", "full_mode.py", "history_source.py", "tools/install_screen.py", "install.sh"):
             shutil.copy2(ROOT / f, self.repo / f)
-        self.env = dict(HOME=str(self.home), PATH=os.defpath, LANG="en_US.UTF-8")
+        self.env = {"HOME": str(self.home), "PATH": os.defpath, "LANG": "en_US.UTF-8"}
         self.cli = self.repo / "bin/wechat-cli4x"
         self.cli.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -66,7 +65,7 @@ print(json.dumps(out))
 
     def run_cmd(self, cmd, data=None):
         return subprocess.run(cmd, cwd=self.repo, env=self.env, text=True, input=data, capture_output=True,
-                              timeout=10)
+                              timeout=10, check=False)
 
     def bind(self, path=None):
         return self.run_cmd([sys.executable, "-IB", "tools/install_screen.py", "--bind-history",
@@ -102,6 +101,25 @@ print(json.dumps(out))
         self.assertEqual(self.call("list_chats")["total_chats"], 2)
         self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.snap.glob("*-shm")))
+
+    def test_snapshot_cursor_handles_shard_ties_and_stays_off_ui(self):
+        for index, user in enumerate(("a", "b", "a")):
+            table = "Msg_" + hashlib.md5(user.encode()).hexdigest()
+            self.sql(self.snap / f"message_{index}.db", f"UPDATE {table} SET create_time=99, message_content='同秒'")
+        self.assertEqual(self.bind().returncode, 0)
+        first = self.call("search_messages", query="同秒", limit=1)
+        second = self.call("search_messages", query="同秒", limit=1, cursor=first["next_cursor"])
+        last = self.call("search_messages", query="同秒", limit=1, cursor=second["next_cursor"])
+        self.assertEqual([p["messages"][0]["shard"] for p in (first, second, last)],
+                         ["message_2.db", "message_1.db", "message_0.db"])
+        self.assertFalse(last["has_more"])
+        self.assertIsNone(last["next_cursor"])
+        result = self.call("chat_history", chat="甲", cursor=first["next_cursor"])
+        self.assertEqual(result["source"], "snapshot")
+        self.assertEqual([m["shard"] for m in result["messages"]], ["message_0.db"])
+        self.assertIn("error", self.call("chat_history", chat="甲", cursor="bad"))
+        self.assertIn("error", self.call("chat_history", chat="甲", before=10, since=10))
+        self.assertFalse((self.home / "calls").exists())
 
     def test_prefers_ui_then_falls_back_to_bound_source(self):
         self.assertEqual(self.bind().returncode, 0)
@@ -145,7 +163,9 @@ print(json.dumps(out))
         finally:
             db.close()
         self.assertEqual(self.bind().returncode, 0)
-        self.assertEqual([r["id"] for r in self.call("search_messages", query="%")["messages"]], [2])
+        messages = self.call("search_messages", query="%")["messages"]
+        self.assertEqual([r["id"] for r in messages], [2])
+        self.assertIn("%", messages[0]["text"])
 
     def test_send_preflight_by_default_and_cancellation(self):
         args = {"to": "甲", "text": "never sent"}
