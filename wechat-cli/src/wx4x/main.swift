@@ -942,15 +942,15 @@ struct ChatOpener {
         let x0 = result.frame.minX - surface.frame.minX
         let y0 = result.frame.minY - surface.frame.minY
         let labels = lines.filter {
-            let x = $0.x * win.bounds.width
-            let y = (1 - $0.centerNY) * win.bounds.height
+            let x = CGFloat($0.x) * win.bounds.width
+            let y = CGFloat(1 - $0.centerNY) * win.bounds.height
             return x > x0 + 30 && x < x0 + result.frame.width - 40 && y > y0 + 10 &&
                 strictText($0.text) == title
         }
         guard labels.count <= 1 else { throw UIProblem("ambiguous_window") }
         guard hasSearchBox(lines), strictText(headerText(lines)) == title,
               let label = labels.first else { return false }
-        let offset = (1 - label.centerNY) * win.bounds.height - y0
+        let offset = CGFloat(1 - label.centerNY) * win.bounds.height - y0
         guard (15...45).contains(offset) else { throw UIProblem("selection_not_verified") }
         return true
     }
