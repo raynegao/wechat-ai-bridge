@@ -115,13 +115,16 @@ esac
 
         messages = self.rpc([request(1, "initialize"), '{"jsonrpc":"2.0","method":"notifications/initialized"}',
                              request(2, "tools/list"), request(3, "ping")])
-        self.assertEqual(messages[0]["result"]["serverInfo"]["version"], "3.6.0")
+        self.assertEqual(messages[0]["result"]["serverInfo"]["version"], "3.7.0")
         available = {t["name"]: t for t in messages[1]["result"]["tools"]}
         self.assertEqual(set(available), TOOLS)
         self.assertIs(available["wechat_send_message"]["inputSchema"]["properties"]["dry_run"]["default"], True)
         self.assertIs(available["wechat_send_file"]["inputSchema"]["properties"]["dry_run"]["default"], True)
         for tool in ("wechat_send_file", "wechat_download_file"):
             self.assertFalse(available[tool]["annotations"]["readOnlyHint"])
+        download = available["wechat_download_file"]["inputSchema"]
+        self.assertEqual(set(download["properties"]), {"file_name", "source_title", "size_bytes"})
+        self.assertEqual(download["required"], ["file_name"])
         self.assertEqual(set(available["wechat_open_chat"]["inputSchema"]["properties"]), {"to"})
         self.assertEqual(messages[2]["result"], {})
 
@@ -153,6 +156,11 @@ esac
             ("wechat_send_file", {"dry_run": "false", "to": "a", "path": "/test"}),
             ("wechat_send_file", {"to": "a", "path": "/test", "text": "extra"}),
             ("wechat_download_file", {"file_name": "demo", "path": "/test"}),
+            ("wechat_download_file", {"file_name": "demo", "size_bytes": 1}),
+            ("wechat_download_file", {"file_name": "demo", "source_title": "", "size_bytes": 1}),
+            ("wechat_download_file", {"file_name": "demo", "source_title": "A", "size_bytes": False}),
+            ("wechat_download_file", {"file_name": "demo", "source_title": "A", "size_bytes": 1.5}),
+            ("wechat_download_file", {"file_name": "demo", "source_title": "A", "size_bytes": 0}),
             ("wechat_send_message", {"dry_run": 0, "to": "a", "text": "test"}),
             ("wechat_send_message", {"dry_run": "false", "to": "a", "text": "test"}),
             ("wechat_open_chat", {"to": "a", "text": "test"}),

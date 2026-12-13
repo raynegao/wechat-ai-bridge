@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import time
@@ -220,6 +221,39 @@ class Cache:
                 state = "file_changed"
         return None, state
 
+    def destination(self, destination_dir):
+        folder = Path(destination_dir) if destination_dir else Path.home() / "Downloads" / DEFAULT_FOLDER
+        if not folder.is_absolute() or str(folder).startswith("//") or ".." in folder.parts:
+            raise ValueError("absolute_directory_required")
+        resolved = folder.resolve()
+        for root in self.roots:
+            if root.resolve() in (resolved, *resolved.parents):
+                raise ValueError("destination_is_wechat_cache")
+        return folder
+
+    def check_download(self, ref, native, destination_dir):
+        """Check both volumes and existing path components without creating anything."""
+        folder = _local_root(self.destination(destination_dir))
+        if native is None:
+            raise ValueError("wechat_cache_unavailable")
+        native = _local_root(Path(native))
+        if native not in self.roots or native.resolve() != native:
+            raise ValueError("wechat_cache_unavailable")
+        devices = {}
+        for path in (native, folder):
+            if path != path.resolve():
+                raise ValueError("unsafe_download_directory")
+            while not path.exists():
+                if path.is_symlink() or path.parent == path:
+                    raise ValueError("unsafe_download_directory")
+                path = path.parent
+            if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+                raise ValueError("download_directory_unavailable")
+            device = path.stat().st_dev
+            devices[device] = devices.get(device, 0) + ref.size
+            if shutil.disk_usage(path).free < devices[device] + 8 * BLOCK:
+                raise ValueError("insufficient_disk_space")
+
     def export(self, ref, destination_dir=None, wait_seconds=0):
         deadline = time.monotonic() + wait_seconds
         while True:
@@ -228,16 +262,10 @@ class Cache:
                 break
             if state == "file_digest_missing" or time.monotonic() >= deadline:
                 return {**ref.summary(), "saved": False, "error": state,
-                        "hint": "未找到与消息大小和校验值一致的完整文件。请在 Mac 微信下载原件后再试，过期文件需请对方重发。"}
+                        "hint": "未找到与消息大小和校验值一致的完整文件。可检查微信的下载状态。过期文件需请对方重发。"}
             time.sleep(min(0.75, max(0, deadline - time.monotonic())))
             self.index = None
-        folder = Path(destination_dir) if destination_dir else Path.home() / "Downloads" / DEFAULT_FOLDER
-        if not folder.is_absolute() or ".." in folder.parts:
-            raise ValueError("absolute_directory_required")
-        resolved = folder.resolve()
-        for root in self.roots:
-            if root.resolve() in (resolved, *resolved.parents):
-                raise ValueError("destination_is_wechat_cache")
+        folder = self.destination(destination_dir)
         with item.open() as source, _directory(folder) as out:
             result = _save(source, out, ref)
         return {**ref.summary(), **result, "saved": True, "path": str(folder / result["saved_name"]),

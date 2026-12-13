@@ -34,8 +34,9 @@ TOOLS = [
     tool("list_chats", "列出已授权快照中的会话。未配置快照时无法枚举所有会话。", {"limit": LIMIT}),
     tool("wechat_open_chat", "用完整且唯一的会话标题打开或复用独立窗口。可能改变排序和未读状态。只开窗，不输入或发送消息。",
          {"to": STRING}, ["to"], read=False),
-    tool("wechat_download_file", "保存单个普通附件。使用绑定快照时传 chat、shard、local_id，可指定绝对目录 destination_dir。使用微信窗口时先下载并复制文件，只传 file_name。默认保存到下载目录的 WeChat Files。",
+    tool("wechat_download_file", "用 file_name 和来源会话全名 source_title 自动下载到微信缓存，可加 size_bytes。仅传 file_name 可另存复制的微信文件。快照方式传 chat、shard、local_id，可加 destination_dir。",
          {"file_name": {"type": "string", "minLength": 1, "maxLength": 255}, "chat": STRING,
+          "source_title": STRING, "size_bytes": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
           "shard": STRING, "local_id": {"type": "integer", "minimum": 1},
           "destination_dir": {"type": "string", "minLength": 1, "maxLength": 4096}}, read=False),
     tool("wechat_send_file", "发送一个本地普通文件。to 为完整会话名，path 为绝对路径。默认只预检。本人确认后传 dry_run=false 及预检的 file.sha256，Mac 还会弹窗确认。结果不明禁止自动重发。",
@@ -49,6 +50,12 @@ TOOLS = [
 ]
 SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 HINTS = {
+    "download_pending": "结果未确认，请核对微信中的下载状态，不要重复点击。",
+    "download_visible": "已看到未下载标记消失。窗口版无实时消息摘要，未校验或另存文件。",
+    "file_already_local": "微信未显示未下载标记。要另存时，可复制该文件并仅传 file_name。",
+    "file_expired": "微信显示原件已过期或失效，无法恢复。",
+    "file_search_not_unique": "未核对到唯一完整匹配的结果，已停止。",
+    "file_window_busy": "已有聊天文件窗口或弹层，已保留原状态。",
     "wechat_not_running": "请在 Mac 上启动微信并登录。",
     "no_window": "请将微信主窗口放在当前桌面，取消最小化。",
     "window_tool_unavailable": "请核对下载内容、程序的执行权限和 macOS 的安全提示。",
@@ -147,6 +154,8 @@ class FullMode:
                 result["hint"] = hint
             return result
         except (subprocess.TimeoutExpired, ValueError, TypeError, OSError):
+            if payload.get("action") == "download_file" and "source_title" in payload:
+                return {"error": "download_unverified", "download_requested": None, "saved": False, "retry": False}
             if submitting:
                 return {"error": "send_outcome_unknown", "sent": None, "retry": False}
             return {"error": "window_tool_unavailable"}
@@ -172,10 +181,12 @@ class FullMode:
                     code = "window_not_verified"
                 return {"error": code, "sent": False, "target_verified": False, "retry": False, "hint": HINTS[code]}
             if name == "wechat_download_file":
-                if set(args) == {"file_name"}:
+                if (set(args) == {"file_name"} or
+                        {"file_name", "source_title"} <= args.keys() <= {"file_name", "source_title", "size_bytes"}):
                     with ui_lock():
-                        return self.native({"action": "download_file", "file_name": args["file_name"]})
-                if "file_name" in args or not {"chat", "shard", "local_id"} <= args.keys():
+                        return self.native({"action": "download_file", **args})
+                if (set(args) & {"file_name", "source_title", "size_bytes"}
+                        or not {"chat", "shard", "local_id"} <= args.keys()):
                     return {"error": "invalid_download_selection", "saved": False}
                 try:
                     with Snapshot(configured()) as db:

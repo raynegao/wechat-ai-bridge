@@ -28,7 +28,7 @@ import sys
 import time
 import unicodedata
 from collections import OrderedDict
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
@@ -47,7 +47,7 @@ from attachments import (
     parse_reference,
     upload_summary,
 )
-from history_source import ZSTD_MAGIC, decode_frame
+from history_source import ZSTD_MAGIC, config_dir, decode_frame
 from message_query import (
     Source,
     cursor_for,
@@ -57,7 +57,7 @@ from message_query import (
     time_filter,
 )
 
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 PLAIN_DIR = os.path.join(BRIDGE_DIR, "plain")
 MSG_DB = os.path.join(PLAIN_DIR, "message_0.db")
 CONTACT_DB = os.path.join(PLAIN_DIR, "contact.db")
@@ -722,13 +722,101 @@ class Store:
         return None
 
     @cached_property
-    def file_cache(self):
+    def native_files(self):
         source = _source_file("message/message_0.db")
-        native = source.parents[2] / "msg/file" if source else None
-        return Cache([native, Path(MEDIA_DIR) / "file"])
+        return source.parents[2] / "msg/file" if source else None
+
+    @cached_property
+    def file_cache(self):
+        return Cache([self.native_files, Path(MEDIA_DIR) / "file"])
+
+    def _file_source(self, uname, ref):
+        # The file manager's source column shows the conversation title. Require
+        # one unique title and reject collisions introduced by OCR spacing.
+        resolved = _resolve_send_target(self.ct, uname)
+        title = resolved.get("keyword")
+        if not title or resolved.get("username") != uname:
+            raise ValueError("file_source_unverified")
+
+        def key(s):
+            return "".join(unicodedata.normalize("NFC", s).split()).casefold()
+
+        if any(other != uname and any(key(x) == key(title) for x in labels[:2] if x)
+               for other, labels in self.contacts.items()):
+            raise ValueError("file_source_ambiguous")
+        # A name collision within this conversation can point at a different
+        # message even if a filtered UI only shows one result. Never pick by rank.
+        wanted = key(ref.name)
+        rows = self.msg.execute(
+            f'SELECT local_type, message_content FROM "{self.tables[uname]}" WHERE local_type IN (?, ?)',
+            FILE_TYPES)
+        for kind, body in rows:
+            try:
+                candidate = parse_reference(_msg_body(body), kind)
+            except ValueError:
+                continue
+            if key(candidate.name) == wanted and (candidate.size, candidate.md5) != (ref.size, ref.md5):
+                raise ValueError("file_name_ambiguous")
+        return title
+
+    def _download_column(self, table):
+        # Older snapshots lack this column. The table comes from the store's own map.
+        names = {row[1] for row in self.msg.execute(f'PRAGMA table_info("{table}")')}
+        return "download_status" if "download_status" in names else "NULL"
+
+    def _retrieve_file(self, uname, ref, created, status, destination, wait_seconds, auto_download):
+        cache = self.file_cache
+        item, state = cache.find(ref)
+        # No UI or network request for a local hit, a passive wait or a missing fingerprint.
+        if item or state in ("file_digest_missing", "file_changed"):
+            return cache.export(ref, destination, wait_seconds or 0)
+
+        # Mac WeChat 4.2 reports 6 after the file manager changes 未下载 to 已过期.
+        # A local copy with a valid digest always wins over a stale remote flag.
+        if status == 6:
+            return {**ref.summary(), "saved": False, "verified": False, "error": "file_expired",
+                    "download_requested": False, "retry": False, "hint": DOWNLOAD_HINTS["file_expired"]}
+        if not auto_download:
+            return cache.export(ref, destination, wait_seconds or 0)
+        cache.check_download(ref, self.native_files, destination)
+        source = self._file_source(uname, ref)
+        if type(created) is not int or created <= 0:
+            raise ValueError("file_time_unverified")
+        timeout = 30 if wait_seconds is None else wait_seconds
+        with _download_lock(ref.md5) as first:
+            # A second project can observe the same WeChat transfer without
+            # opening a second window. Release the shared UI lock before waiting.
+            if first:
+                from full_mode import ui_lock
+                with ui_lock():
+                    cache.index = None
+                    if cache.find(ref)[0]:
+                        return cache.export(ref, destination)
+                    if _send_busy():
+                        raise ValueError("wechat_ui_busy")
+                    ui = _request_download(ref, source, created)
+            else:
+                ui = {"state": "download_pending", "download_requested": False, "shared_transfer": True}
+            cache.index = None
+            requested = ui.get("download_requested")
+            stage = ui.get("state")
+            waiting = ui.get("error") != "file_expired" and (requested is not False or stage == "download_pending")
+            details = {k: v for k, v in ui.items() if k not in ("error", "state")}
+            try:
+                export = cache.export(ref, destination, timeout if waiting else 0)
+            except (ValueError, OSError):
+                return {**details, "saved": False, "verified": False, "error": "file_export_failed",
+                        "hint": "请检查目的目录和磁盘空间，可用 auto_download=false 仅核对并保存已下载的原件。"}
+            if export.get("saved"):
+                return {**details, **export, "source": "wechat_download" if waiting else "wechat_local"}
+            code = ui.get("error") or ("download_pending" if waiting else stage) or "download_unverified"
+            if export.get("error") == "file_digest_mismatch" and not ui.get("error"):
+                code = "file_digest_mismatch"
+            return {**export, **details, "error": code, "cache_state": export["error"], "verified": False,
+                    "retry": False, "hint": DOWNLOAD_HINTS.get(code, "未核实原件，未交付文件。请先核对微信状态。")}
 
     def _media_row(self, uname, row):
-        lid, ts, kind, packed, raw = row
+        lid, ts, kind, packed, raw, status = row
         info = {"local_id": lid, "time": iso(ts)}
         if kind in FILE_TYPES:
             try:
@@ -736,6 +824,8 @@ class Store:
             except ValueError as exc:
                 return {**info, "type": "file", "available": False, "path": None, "error": str(exc)}
             item, state = self.file_cache.find(ref)
+            if not item and status == 6 and state == "not_downloaded":
+                state = "file_expired"
             return {**info, "type": "file", **ref.summary(), "state": state,
                     "available": bool(item), "path": str(item.path) if item else None}
         if kind not in (3, 43):
@@ -745,24 +835,31 @@ class Store:
         return {**info, "type": "image" if kind == 3 else "video", "md5": md5,
                 "file_name": fname, "path": path, "available": path is not None}
 
-    def wechat_download_file(self, chat, local_id, destination_dir=None, wait_seconds=0):
-        """Export exactly one chat attachment without opening it or activating WeChat."""
+    def wechat_download_file(self, chat, local_id, destination_dir=None, wait_seconds=None, auto_download=True):
+        """Export one exact attachment. Only cache misses may operate the Chat Files window."""
         name = SEND_ALIASES.get(chat, chat)
         uname = self.find_chat(name)
         if not isinstance(uname, str):
             return {**uname, "saved": False}
         if name != uname and name.casefold() not in {v.casefold() for v in self.contacts.get(uname, ()) if v}:
             return {"error": "exact_chat_required", "saved": False, "hint": "请使用 chat_media 返回的 username 或完整会话名。"}
+        table = self.tables[uname]
         row = self.msg.execute(
-            f'SELECT local_type, message_content FROM "{self.tables[uname]}" WHERE local_id=?',
+            f'SELECT local_type, message_content, create_time, {self._download_column(table)} '
+            f'FROM "{table}" WHERE local_id=?',
             (local_id,)).fetchone()
         if row is None:
             return {"error": "message_not_found", "saved": False}
         try:
             ref = parse_reference(_msg_body(row[1]), row[0])
-            return {"local_id": local_id, **self.file_cache.export(ref, destination_dir, wait_seconds)}
+            info = self._retrieve_file(uname, ref, row[2], row[3], destination_dir, wait_seconds, auto_download)
+            return {"local_id": local_id, **info}
         except ValueError as exc:
-            return {"error": str(exc), "saved": False}
+            code = str(exc)
+            result = {"error": code, "saved": False}
+            if code in DOWNLOAD_HINTS:
+                result["hint"] = DOWNLOAD_HINTS[code]
+            return result
         except OSError:
             return {"error": "file_export_failed", "saved": False,
                     "hint": "请核对文件、目录权限、剩余空间及磁盘对硬链接的支持。"}
@@ -779,7 +876,7 @@ class Store:
             return {"error": "cursor_chat_mismatch"}
         where, args = time_filter(Source(self.msg, tbl, uname, ""), parse_time(since),
                                   parse_time(before), position)
-        sql = f'SELECT local_id, create_time, local_type, packed_info_data, message_content FROM "{tbl}"' + where
+        sql = f'SELECT local_id, create_time, local_type, packed_info_data, message_content, {self._download_column(tbl)} FROM "{tbl}"' + where
         condition = f"local_type IN ({','.join('?' * len(types))})"
         if FILE_TYPE in types:
             def file_message(raw):
@@ -806,7 +903,7 @@ class Store:
             return uname
         tbl = self.tables[uname]
         row = self.msg.execute(
-            f'SELECT local_id, create_time, local_type, packed_info_data, message_content FROM "{tbl}" WHERE local_id=?',
+            f'SELECT local_id, create_time, local_type, packed_info_data, message_content, {self._download_column(tbl)} FROM "{tbl}" WHERE local_id=?',
             (local_id,)).fetchone()
         if row is None:
             return {"error": "message_not_found"}
@@ -1656,6 +1753,97 @@ def _audit(when, chars, sent):
         pass
 
 
+DOWNLOAD_HINTS = {
+    "wechat_ui_busy": "其他微信操作正在进行，未启动本次下载。",
+    "file_name_ambiguous": "会话中有同名但内容不同的文件，未按顺序猜选。",
+    "file_source_ambiguous": "存在同名会话，无法核对文件来源。",
+    "file_source_unverified": "未能核对唯一的来源会话标题，未启动下载。",
+    "file_size_unverified": "界面文件大小与消息不匹配或无法读取，未启动下载。",
+    "file_time_unverified": "界面日期与消息日期不符或无法核对，未启动下载。",
+    "main_window_busy": "需要微信主窗口在当前桌面，且没有其他弹层。已保留原窗口。",
+    "wechat_cache_unavailable": "未找到当前用户唯一的微信文件缓存，无法核对下载结果。",
+    "insufficient_disk_space": "微信缓存或目的目录所在磁盘空间不足，未启动下载。",
+    "file_window_layout_unknown": "未识别简体中文版 Mac 微信 4.2.x 的聊天文件窗口。",
+    "window_capture_blocked": "微信未提供可核对的文件界面，无法确认下载项。",
+    "download_pending": "微信可能仍在下载。用原参数加 auto_download=false、wait_seconds=30 继续核对，不重复点下载。",
+    "download_unverified": "未确认下载结果。请先用 auto_download=false 核对本地是否已有原件。",
+    "file_expired": "微信显示原件已过期或失效，无法通过下载按钮恢复。",
+    "file_already_local": "微信未显示未下载标记，但本机没有通过校验的原件。请检查微信文件目录。",
+    "file_search_not_unique": "未找到唯一且完整匹配的搜索结果，不会选择同名或近似文件。",
+    "file_row_unverified": "未能核对文件名和来源会话，已停止。",
+    "file_menu_unverified": "未能核对微信的聊天文件菜单，未按坐标猜选。",
+    "download_menu_unverified": "未能核对唯一的下载命令，未选择打开、转发或下载到其他位置。",
+    "file_window_busy": "微信的聊天文件窗口或弹层正在使用，已保留原状态。",
+    "file_ocr_unavailable": "本机文字识别暂不可用，未激活微信。",
+    "file_digest_mismatch": "本机同名文件的摘要与消息不一致，未交付。",
+    "user_input_detected": "检测到用户操作，已停止操作微信。请先核对缓存状态。",
+    "window_changed": "微信的窗口、焦点或菜单有变化。请先核对缓存状态。",
+    "wechat_not_running": "未找到已运行的 Mac 微信。",
+    "screen_permission_missing": "需要给启动 MCP 的应用授予屏幕录制权限以核对微信菜单。",
+    "accessibility_missing": "需要给启动 MCP 的应用授予辅助功能权限以操作微信。",
+}
+
+
+@contextmanager
+def _download_lock(digest):
+    """Cross-process rendezvous without filenames, messages, hashes or receipts on disk."""
+    root = config_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(root / "downloads.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, int(digest[:14], 16))
+        except (BlockingIOError, PermissionError):
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _request_download(ref, source, created):
+    """One bounded, process-local GUI attempt. Native UI output is never a file receipt."""
+    payload = {"action": "fetch_file", "file_name": ref.name, "size_bytes": ref.size,
+               "source_title": source, "create_time": created}
+    unknown = {"error": "download_unverified", "download_requested": None}
+    try:
+        proc = subprocess.run([BUNDLED_CLI, "portable"], input=json.dumps(payload),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+                              text=True, timeout=60)
+        if proc.returncode != 0 or len(proc.stdout) > 4096:
+            return unknown
+        value = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return unknown
+    if not isinstance(value, dict):
+        return unknown
+    error = value.get("error")
+    if error is not None and (not isinstance(error, str) or not re.fullmatch(r"[a-z_]{1,60}", error)):
+        return unknown
+    requested = value.get("download_requested")
+    stage = value.get("state")
+    if type(requested) is not bool:
+        if error in ("wechat_not_running", "accessibility_missing", "screen_permission_missing",
+                     "file_ocr_unavailable", "file_window_layout_unknown", "user_input_detected"):
+            return {"error": error, "download_requested": False}
+        return unknown
+    if not error and ((requested and stage != "download_requested") or
+                      (not requested and stage not in ("download_pending", "file_already_local"))):
+        return unknown
+    info = {"download_requested": requested}
+    if error:
+        info["error"] = error
+    else:
+        info["state"] = stage
+    if value.get("window_cleanup") in ("closed", "not_opened", "window_changed", "close_unavailable", "close_unconfirmed"):
+        info["window_cleanup"] = value["window_cleanup"]
+    if type(value.get("focus_restored")) is bool:
+        info["focus_restored"] = value["focus_restored"]
+    if type(value.get("foreground_ms")) is int and 0 <= value["foreground_ms"] < 60000:
+        info["foreground_ms"] = value["foreground_ms"]
+    return info
+
+
 def _send_busy():
     # A flock is released on close, but its file can remain forever.
     try:
@@ -1834,7 +2022,7 @@ TOOLS = [
     },
     {
         "name": "chat_media",
-        "description": "列出会话图片、视频或文件。普通附件按消息长度和 MD5 核验，传 username 和 local_id 给 wechat_download_file 保存。",
+        "description": "列出会话图片、视频或文件。普通附件按消息长度和 MD5 核验。not_downloaded 表示未缓存，传 username 和 local_id 给 wechat_download_file 可自动下载。file_expired 表示微信标记已过期。",
         "inputSchema": {"type": "object", "required": ["chat"], "properties": {
             **TIME_RANGE, "chat": CHAT,
             "type": {"type": "string", "enum": ["all", "image", "video", "file"], "default": "all"},
@@ -1850,15 +2038,17 @@ TOOLS = [
     {
         "name": "wechat_download_file",
         "description": ("将指定会话的单个普通文件附件从 Mac 微信保存到本机，校验原件，不覆盖已有文件。"
-                        "先用 chat_media(type=file) 找到 username 和 local_id。未缓存可等待微信完成下载，不能恢复过期文件。"),
+                        "先从 chat_media(type=file) 取 username 和 local_id。默认自动查找并点击微信的下载按钮，可能短暂切换焦点。只在实际大小和摘要通过校验后返回已保存。过期文件无法恢复。"),
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
         "inputSchema": {"type": "object", "required": ["chat", "local_id"], "properties": {
             "chat": {"type": "string", "description": "精确会话名或 username"},
             "local_id": {"type": "integer", "minimum": 1, "description": "同一会话中的消息编号"},
             "destination_dir": {"type": "string", "maxLength": 4096,
                                 "description": "本人指定的绝对目录，默认 ~/Downloads/WeChat Files"},
-            "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 90, "default": 0,
-                             "description": "等待 Mac 微信将原件下载到本地的秒数，不操作窗口"}}},
+            "auto_download": {"type": "boolean", "default": True,
+                              "description": "缺少本地原件时自动在聊天文件里下载。false 时完全不操作微信窗口。"},
+            "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 90,
+                             "description": "等待微信落盘的秒数。自动下载默认 30 秒，仅查缓存默认 0 秒。结果不明时传 auto_download=false 继续等待。"}}},
     },
     {
         "name": "wechat_send_file",
@@ -2018,7 +2208,7 @@ def wechat_status():
         "cli": WECHAT_CLI,
         "keyboard_send": bool(st.get("keyboard_send")),
         "file_transfer": {"download": "verified_local_cache", "send": "preflight_sha256",
-                          "max_upload_bytes": MAX_UPLOAD},
+                          "auto_download": True, "download_ui": "chat_files", "max_upload_bytes": MAX_UPLOAD},
         "db_missing": [os.path.basename(f) for f in (MSG_DB, CONTACT_DB) if not os.path.isfile(f)],
         "db_synced_seconds_ago": sync_age,
         "db_path": MSG_DB,

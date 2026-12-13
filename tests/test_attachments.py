@@ -39,6 +39,21 @@ class AttachmentTests(unittest.TestCase):
         self.xml = (f"<appmsg><type>6</type><title><![CDATA[{self.name}]]></title>"
                     f"<appattach><totallen>3</totallen></appattach><md5>{self.ref.md5}</md5></appmsg>")
 
+    def test_download_checks_capacity_and_symlinks_before_ui(self):
+        cache = Cache([self.cache])
+        cache.check_download(self.ref, self.cache, self.out)
+        self.assertFalse(self.out.exists())
+        with self.assertRaisesRegex(ValueError, "destination_is_wechat_cache"):
+            cache.check_download(self.ref, self.cache, self.month)
+        with patch("attachments.shutil.disk_usage") as disk:
+            disk.return_value.free = 8 * 1024 * 1024 + self.ref.size
+            with self.assertRaisesRegex(ValueError, "insufficient_disk_space"):
+                cache.check_download(self.ref, self.cache, self.out)
+        self.out.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "unsafe_download_directory"):
+            cache.check_download(self.ref, self.cache, self.out / "another")
+        self.assertFalse((self.root / "another").exists())
+
     def test_strict_xml_and_group_prefix(self):
         self.assertEqual(parse_reference("demo:\n<msg>" + self.xml + "</msg>", FILE_TYPE), self.ref)
         self.assertEqual(parse_reference(self.xml, 49), self.ref)

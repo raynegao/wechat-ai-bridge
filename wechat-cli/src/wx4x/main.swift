@@ -708,7 +708,7 @@ struct ChatOpener {
 
     init(_ app: NSRunningApplication, _ title: String, token: String?, portable: Bool = false) throws {
         if portable && !CGPreflightScreenCaptureAccess() { throw UIProblem("screen_permission_missing") }
-        guard exactWindowTitle(title, title), !["设置","搜索","聊天记录","通讯录","朋友圈","收藏","文件","视频通话"].contains(title),
+        guard exactWindowTitle(title, title), !["设置","搜索","聊天记录","聊天文件","通讯录","朋友圈","收藏","文件","视频通话"].contains(title),
               !app.isHidden, let url = app.bundleURL,
               let version = Bundle(url: url)?.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
               version.hasPrefix("4.2.") else { throw UIProblem("open_detached_chat") }
@@ -1053,7 +1053,8 @@ struct ChatWindow {
     let id: CGWindowID
     let title: String
 
-    static func locate(_ app: NSRunningApplication, title: String) throws -> ChatWindow? {
+    static func locate(_ app: NSRunningApplication, title: String, files: Bool = false) throws -> ChatWindow? {
+        guard (title == "聊天文件") == files else { throw UIProblem("window_not_verified") }
         guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
         let owner = AXUIElementCreateApplication(app.processIdentifier)
         let all = axValue(owner, "AXWindows") as? [AXUIElement] ?? []
@@ -1576,7 +1577,13 @@ func sendFileRequest(_ request: Reply, app: NSRunningApplication, win: Win, chat
 
 func portableCommand(_ payload: Reply) throws -> Reply {
     let action = payload["action"] as? String ?? ""
-    if action == "download_file" { return try SelectedAttachment.download(payload) }
+    if action == "fetch_file" || action == "inspect_download" {
+        return try AttachmentDownload.run(payload,database:true,inspect:action == "inspect_download")
+    }
+    if action == "download_file" {
+        if payload["source_title"] != nil { return try AttachmentDownload.run(payload,database:false) }
+        return try SelectedAttachment.download(payload)
+    }
     guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
     guard let win = wechatWindows().first else { throw UIProblem("no_window") }
     if action == "status" {
@@ -1590,6 +1597,7 @@ func portableCommand(_ payload: Reply) throws -> Reply {
         return ["state": state, "accessibility": AXIsProcessTrusted(), "keyboard_send": AXIsProcessTrusted(),
                 "screen_permission": CGPreflightScreenCaptureAccess(), "wechat_version":version,
                 "auto_open_supported": version.hasPrefix("4.2.") && AXIsProcessTrusted() && CGPreflightScreenCaptureAccess(),
+                "auto_download_supported": version.hasPrefix("4.2.") && AXIsProcessTrusted() && CGPreflightScreenCaptureAccess(),
                 "local_confirmation":true]
     }
     let limit = max(1, min(100, payload["limit"] as? Int ?? 30))

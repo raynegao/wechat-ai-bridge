@@ -144,6 +144,190 @@ class LocalTests(unittest.TestCase):
         self._run_cli.assert_not_called()
         self._submit_once.assert_not_called()
 
+    def missing_file(self):
+        native = self.root / "msg/file"
+        native.mkdir(parents=True, exist_ok=True)
+        s = patch.object(server, "_source_file", return_value=self.root / "db_storage/message/message_0.db")
+        s.start()
+        self.addCleanup(s.stop)
+        self.add("b", [(10, 401, self.attachment_xml())], kind=server.FILE_TYPE)
+        return native / "2026-03"
+
+    def test_auto_download_one_exact_file_then_reuse_the_verified_copy(self):
+        month = self.missing_file()
+        args = {"chat": "b", "local_id": 10}
+        def fetch(ref, title, created):
+            self.assertEqual((ref.name, ref.size, title, created), ("report.pdf", 3, "甲乙", 401))
+            month.mkdir()
+            (month / ref.name).write_bytes(b"abc")
+            return {"state": "download_requested", "download_requested": True,
+                    "window_cleanup": "closed", "focus_restored": True}
+        with patch.object(server, "_request_download", side_effect=fetch) as native:
+            result = self.call("wechat_download_file", **args)
+            self.assertTrue(result["verified"] and result["saved"] and result["download_requested"])
+            self.assertEqual(result["window_cleanup"], "closed")
+            self.assertEqual(Path(result["path"]).read_bytes(), b"abc")
+            self.assertEqual(result["source"], "wechat_download")
+            self.assertEqual(result["sha256"], hashlib.sha256(b"abc").hexdigest())
+            again = self.call("wechat_download_file", **args)
+            self.assertTrue(again["reused"])
+            self.assertEqual(again["source"], "wechat_local")
+            native.assert_called_once()
+        self._submit_once.assert_not_called()
+
+    def test_no_ui_when_passive_or_invalid_or_ambiguous(self):
+        month = self.missing_file()
+        args = {"chat": "b", "local_id": 10}
+        with patch.object(server, "_request_download") as native:
+            for change, code in (
+                    ({"auto_download": False}, "not_downloaded"),
+                    ({"auto_download": "true"}, "invalid_auto_download"),
+                    ({"auto_download": 1}, "invalid_auto_download"),
+                    ({"destination_dir": "relative"}, "absolute_directory_required"),
+                    ({"destination_dir": str(month)}, "destination_is_wechat_cache")):
+                data = server.call_tool("wechat_download_file", {**args, **change})
+                self.assertEqual(data["error"], code)
+            with patch.object(server, "_send_busy", return_value=True):
+                self.assertEqual(server.call_tool("wechat_download_file", args)["error"], "wechat_ui_busy")
+            with patch.object(server, "_source_file", return_value=None):
+                data = server.call_tool("wechat_download_file", args)
+                self.assertEqual(data["error"], "wechat_cache_unavailable")
+            self.add("b", [(11, 402, self.attachment_xml("report.pdf", b"xyz"))], kind=server.FILE_TYPE)
+            self.assertEqual(server.call_tool("wechat_download_file", args)["error"], "file_name_ambiguous")
+            native.assert_not_called()
+
+    def test_ui_success_or_unknown_does_not_prove_a_download(self):
+        month = self.missing_file()
+        args = {"chat": "b", "local_id": 10, "wait_seconds": 0}
+        for ui, code in (
+                ({"state": "download_requested", "download_requested": True}, "download_pending"),
+                ({"state": "download_pending", "download_requested": False}, "download_pending"),
+                ({"error": "file_expired", "download_requested": False}, "file_expired"),
+                ({"error": "file_search_not_unique", "download_requested": False}, "file_search_not_unique"),
+                ({"error": "download_unverified", "download_requested": None}, "download_unverified")):
+            with patch.object(server, "_request_download", return_value=ui) as click:
+                reply = server.call_tool("wechat_download_file", args)
+                self.assertEqual(reply["error"], code)
+                self.assertFalse(reply["saved"] or reply["verified"] or reply["retry"])
+                self.assertNotIn("path", reply)
+                click.assert_called_once()
+        month.mkdir()
+        (month / "report.pdf").write_bytes(b"xyz")
+        with patch.object(server, "_request_download", return_value={"download_requested": True}):
+            reply = server.call_tool("wechat_download_file", args)
+            self.assertEqual(reply["error"], "file_digest_mismatch")
+            self.assertFalse(reply["saved"])
+        self.assertFalse((Path.home() / "Downloads/WeChat Files").exists())
+
+    def test_lost_ui_reply_uses_the_file_only_and_never_resubmits(self):
+        month = self.missing_file()
+        args = {"chat": "b", "local_id": 10, "wait_seconds": 0}
+        def lost(*a, **kw):
+            self.assertEqual(a[0], [server.BUNDLED_CLI, "portable"])
+            self.assertEqual(set(json.loads(kw["input"])), {
+                "file_name", "source_title", "create_time", "size_bytes", "action"})
+            month.mkdir()
+            (month / "report.pdf").write_bytes(b"abc")
+            raise subprocess.TimeoutExpired("test", 0)
+        with patch.object(subprocess, "run", side_effect=lost) as native:
+            data = self.call("wechat_download_file", **args)
+            self.assertTrue(data["verified"] and data["saved"])
+            self.assertIsNone(data["download_requested"])
+            native.assert_called_once()
+
+    def test_expired_flag_skips_ui_but_never_hides_a_verified_local_copy(self):
+        month = self.missing_file()
+        table = self.table("b")
+        self.execute(self.msg, [(f'ALTER TABLE "{table}" ADD COLUMN download_status INTEGER', ()),
+                                (f'UPDATE "{table}" SET download_status=6 WHERE local_id=10', ())])
+        args = {"chat": "b", "local_id": 10}
+        with patch.object(server, "_request_download") as native:
+            self.assertEqual(self.call("get_media", **args)["state"], "file_expired")
+            self.assertEqual(server.call_tool("wechat_download_file", args)["error"], "file_expired")
+            month.mkdir()
+            (month / "report.pdf").write_bytes(b"abc")
+            self.assertTrue(self.call("wechat_download_file", **args)["verified"])
+            native.assert_not_called()
+
+    def test_vanishing_remote_file_stops_wait_and_never_acts_twice(self):
+        self.missing_file()
+        ui = {"error": "file_expired", "download_requested": True, "window_cleanup": "closed"}
+        with patch.object(server, "_request_download", return_value=ui) as click, \
+                patch("attachments.time.sleep", side_effect=AssertionError):
+            data = server.call_tool("wechat_download_file", {"chat": "b", "local_id": 10})
+            self.assertEqual(data["error"], "file_expired")
+            self.assertTrue(data["download_requested"])
+            self.assertFalse(data["saved"])
+            click.assert_called_once()
+
+    def test_file_driver_end_to_end_with_delayed_native_cache(self):
+        # A separate, synthetic CLI accepts exactly the production JSON and leaves
+        # an incomplete native file. Complete it only after the first size check.
+        month = self.missing_file()
+        exe = self.root / "file-driver"
+        exe.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+assert sys.argv[1:] == ["portable"]
+data = json.load(sys.stdin)
+assert data == {{"action":"fetch_file","file_name":"report.pdf","source_title":"甲乙",
+                "size_bytes":3,"create_time":401}}
+directory = Path({str(month)!r})
+directory.mkdir(exist_ok=False)
+(directory / "report (1).pdf").write_bytes(b"ab")
+print(json.dumps({{"state":"download_requested","download_requested":True,"window_cleanup":"closed",
+                  "focus_restored":True,"saved":True,"path":"/must-be-ignored","sha256":"wrong"}}))
+""")
+        exe.chmod(0o700)
+        complete = []
+        def finish(_delay):
+            with (month / "report (1).pdf").open("ab") as writer:
+                writer.write(b"c")
+            complete.append(True)
+        with patch.object(server, "BUNDLED_CLI", str(exe)), patch("attachments.time.sleep", side_effect=finish):
+            data = self.call("wechat_download_file", chat="b", local_id=10, wait_seconds=4)
+        self.assertEqual(complete, [True])
+        self.assertEqual(data["source"], "wechat_download")
+        self.assertTrue(data["verified"] and data["saved"] and data["focus_restored"])
+        self.assertEqual(data["sha256"], hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual(Path(data["path"]).read_bytes(), b"abc")
+        self.assertFalse(self.log.exists())
+
+    def test_two_processes_coordinate_without_storing_a_name_or_digest(self):
+        digest = hashlib.md5(b"fixture").hexdigest()
+        script = ("from server import _download_lock\n"
+                  f"with _download_lock({digest!r}) as acquired: print(acquired)")
+        def second():
+            return subprocess.check_output([sys.executable, "-B", "-c", script],
+                                           cwd=Path(server.__file__).parent, text=True).strip()
+        with server._download_lock(digest) as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(second(), "False")
+        self.assertEqual(second(), "True")
+        self.assertEqual((server.config_dir() / "downloads.lock").read_bytes(), b"")
+
+    def test_unknown_download_receipt_never_injects_an_export(self):
+        self.missing_file()
+        for claimed in (None, {}, {"saved": True, "path": "/x"}, {"download_requested": 1},
+                        {"state": "download_requested", "download_requested": False},
+                        {"error": "secret text", "download_requested": True}):
+            proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(claimed))
+            with patch.object(subprocess, "run", return_value=proc) as call:
+                result = server.call_tool("wechat_download_file", {"chat": "b", "local_id": 10, "wait_seconds": 0})
+                self.assertEqual(result["error"], "download_unverified")
+                self.assertNotIn("path", result)
+                self.assertFalse(result["saved"])
+                call.assert_called_once()
+
+    def test_download_conflict_waits_without_a_second_click(self):
+        self.missing_file()
+        with patch.object(server, "_download_lock") as lock, patch.object(server, "_request_download") as click:
+            lock.return_value.__enter__.return_value = False
+            data = server.call_tool("wechat_download_file", {"chat": "b", "local_id": 10, "wait_seconds": 0})
+            self.assertEqual(data["error"], "download_pending")
+            self.assertTrue(data["shared_transfer"])
+            click.assert_not_called()
+
     def test_send_file_preflight_and_fingerprint_are_mandatory(self):
         path = self.root / "report.pdf"
         path.write_bytes(b"abc")

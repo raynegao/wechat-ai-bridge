@@ -103,6 +103,22 @@ class NativeInputTests(unittest.TestCase):
         for token in ("mouseEventSource:", "targetClick(", "ensureChat(", "screenPoint(", "scrollWheelEvent2Source:"):
             self.assertNotIn(token, send)
 
+    def test_file_manager_never_posts_global_input_opens_a_document_or_sends(self):
+        driver = (ROOT / "wechat-cli/src/wx4x/AttachmentDownload.swift").read_text(encoding="utf-8")
+        for banned in (".post(tap:", ".cghidEventTap", "CGWarpMouseCursorPosition", "CGDisplayMoveCursorToPoint",
+                       "NSPasteboard", "NSWorkspace.shared.open", "processKey(app,36", "pasteVerifiedFile",
+                       "keyboardSend", "key(36", "targetClick(", "URLSession", "scrollWheelEvent2Source:"):
+            self.assertNotIn(banned, driver)
+        self.assertIn("event.postToPid(app.processIdentifier)", driver)
+        self.assertIn("kCGWindowSharingState", driver)
+        self.assertIn("CFEqual(current.window,chat.window)", driver)
+        self.assertIn("AXCloseButton", driver)
+        fetch = driver.split("private func fetch(", 1)[1].split("private func cleanup", 1)[0]
+        self.assertEqual(fetch.count("post(popup,"), 1)
+        self.assertLess(fetch.index("if inspect"), fetch.index("post(popup,"))
+        self.assertLess(fetch.index("command(.download)"), fetch.index("post(popup,"))
+        self.assertNotIn("processKey(", fetch)
+
     def test_attachments_require_a_single_exact_file_and_never_drive_the_pointer(self):
         swift = (ROOT / "wechat-cli/src/wx4x/FileTransfer.swift").read_text(encoding="utf-8")
         for token in ("mouseEvent", "postToPid", ".post(tap:", "targetClick(", "processKey(",

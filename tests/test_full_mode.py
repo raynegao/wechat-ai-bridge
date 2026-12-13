@@ -37,6 +37,8 @@ if (home/'bad-cli').exists(): sys.exit(12)
 action=p['action']
 if action=='status': out={{'state':'ready','accessibility':True}}
 elif action=='open': out={{'state':'window_ready','opened':True,'target_verified':True,'sent':False}}
+elif action=='download_file' and 'source_title' in p:
+    out={{'saved':False,'state':'download_pending','download_requested':True,'retry':False}}
 elif action=='download_file': out={{'saved':True}}
 elif action in ('send','send_file'): out={{'state':'preflight_ready' if p['dry_run'] else 'cancelled','sent':False}}
 elif (home/'blocked').exists(): out={{'error':'window_capture_blocked'}}
@@ -142,6 +144,23 @@ print(json.dumps(out))
         self.assertEqual(result["ui_attempt"]["error"], "window_capture_blocked")
         self.assertEqual(self.call("chat_history", chat="甲", source="ui")["error"], "window_capture_blocked")
         self.assertEqual(self.call("search_messages", query="车票", source="ui")["error"], "ui_requires_chat")
+
+    def test_exact_window_download_does_not_read_snapshot_or_replay(self):
+        params = {"file_name": "报告.pdf", "source_title": "示例群", "size_bytes": 12345}
+        for args in ({"file_name": "a.txt", "size_bytes": 10}, {"source_title": "b"},
+                     dict(params, destination_dir="/tmp"), dict(params, local_id=12),
+                     dict(params, size_bytes=True), dict(params, size_bytes=-10)):
+            self.assertIn("error", self.call("wechat_download_file", **args))
+        self.assertFalse((self.home / "calls").exists())
+        result = self.call("wechat_download_file", **params)
+        self.assertTrue(result["download_requested"])
+        self.assertFalse(result["saved"])
+        (self.home / "bad-cli").touch()
+        lost = self.call("wechat_download_file", **params)
+        self.assertIsNone(lost["download_requested"])
+        self.assertFalse(lost["retry"])
+        calls = (self.home / "calls").read_text().splitlines()
+        self.assertEqual([json.loads(i) for i in calls], [dict(params, action="download_file")] * 2)
 
     def test_portable_file_uses_preflight_confirmation_and_no_implicit_retry(self):
         args = {"to": "甲", "path": "/example/report.pdf"}

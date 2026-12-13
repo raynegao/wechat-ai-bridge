@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 func attachmentChecks() throws {
+    try downloadChecks()
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
         .resolvingSymlinksInPath()
     let fm = FileManager.default
@@ -92,4 +93,89 @@ func attachmentChecks() throws {
     let live = request.merging(["dry_run":false,"sha256":upload.sha256]) { _,new in new }
     precondition((try? VerifiedUpload(live)) == nil)
     print("离线文件校验、独立剪贴板和防覆盖测试通过。")
+}
+
+// Synthetic window geometry only. No real Vision, clipboard, AX or WeChat calls.
+func downloadChecks() throws {
+    func line(_ value:String,_ x:Double,_ y:Double,_ width:Double,_ frame:CGRect) -> Line {
+        Line(text:value,x:x/frame.width,y:1-(y+7)/frame.height,w:width/frame.width,h:14/frame.height)
+    }
+    func reject<T>(_ operation:() throws -> T) {
+        do { _ = try operation(); preconditionFailure("unsafe file selection") }
+        catch is UIProblem {}
+        catch { preconditionFailure("unexpected file error") }
+    }
+    let file = "会议纪要.pdf"
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = .current
+    let timestamp = Int(calendar.date(from:DateComponents(year:2025,month:12,day:19,hour:15))!.timeIntervalSince1970)
+    let input: Reply = ["action":"fetch_file","file_name":file,"source_title":"读书会",
+                        "size_bytes":1550000,"create_time":timestamp]
+    let target = try DownloadTarget(input,database:true)
+    reject { try DownloadTarget(input,database:false) }
+    for (field, bad) in [("file_name","../file.pdf" as Any),("source_title","a\nb"),
+                         ("size_bytes",true),("size_bytes",1.3),("create_time",0),("path","/tmp")] {
+        var changed = input
+        changed[field] = bad
+        reject { try DownloadTarget(changed,database:true) }
+    }
+    let frame = CGRect(x:100,y:180,width:900,height:560)
+    func field(_ value:String,_ x:Double,_ y:Double,_ width:Double=68) -> Line { line(value,x,y,width,frame) }
+    let top = [field("全部",179,21),field("最近使用",43,99)]
+    let blank = DownloadLayout(top+[field("Q. 搜索",692,21,43)],in:frame)
+    let search = try blank.emptySearch()
+    precondition(search == CGPoint(x:744,y:21))
+    let heading = field("与“会议纪要.pdf”相关的搜索结果（1个）",176,61,300)
+    let expected = top+[heading,field("会议纪要，pdf",223,109,170),field("示例｜读书会",223,129,130),
+                        field("未下载 2025年12月19日",726,108,141),field("1.5M",831,128,36)]
+    let ui = DownloadLayout(expected,in:frame)
+    let hit = try ui.selected(target)
+    precondition(hit.status == .missing && hit.point == CGPoint(x:243,y:109))
+    reject { try ui.emptySearch() }
+    reject { try DownloadLayout(expected+[field(file,223,181)],in:frame).selected(target) }
+    for (i,replacement) in [(0,field("其他",179,21)),(1,field("最近使用",405,99)),
+            (2,field("与“会议纪要.pdf”相关的搜索结果（2个）",176,61)),
+            (2,field("与“会议纪要，pdf”相关的搜索结果（1个）",176,61)),
+            (3,field("会议纪要2.pdf",223,109)),(4,field("示例｜大读书会",223,129)),
+            (4,field("示例｜读书会2",223,129)),(5,field("未下载 2025年12月18日",726,108,141)),
+            (6,field("1.5G",831,128,36)),(6,field("1.5M",831,180,36))] {
+        var changed = expected
+        changed[i] = replacement
+        reject { try DownloadLayout(changed,in:frame).selected(target) }
+    }
+    for (text,state) in [("已过期",DownloadLayout.Status.expired),("接收中",.pending),
+                         ("下载中",.pending),("2025年12月19日",.present)] {
+        var changed = expected
+        changed[5] = field(text,726,108,141)
+        let found = try DownloadLayout(changed,in:frame).selected(target)
+        precondition(found.status == state)
+    }
+    precondition(DownloadLayout.matchesSource("姓名 | 读书会","读书会"))
+    precondition(!DownloadLayout.matchesSource("第二读书会","读书会"))
+    precondition(DownloadLayout.matchesSize("29 B",29))
+    precondition(!DownloadLayout.matchesSize("29 B",30))
+    precondition(DownloadLayout.matchesSize("3.2 KB",3277))
+    let box = CGRect(x:0,y:0,width:210,height:252)
+    func command(_ labels:[String], _ shift:Double=0) throws -> CGPoint {
+        let y = [45.0,88+shift,122,163,207]
+        let lines = zip(labels,y).map { line($0,35,$1,30,box) }
+        return try DownloadLayout(lines,in:box).command(.download)
+    }
+    let standard = ["定位到聊天位置","下载","下载到…","多选","删除"]
+    let action = try command(standard)
+    precondition(action == CGPoint(x:50,y:88))
+    for label in ["下载到…","下载并打开","下载文件","复制","删除","打开","转发…","另存为…","取消下载"] {
+        var changed = standard
+        changed[1] = label
+        reject { try command(changed) }
+    }
+    reject { try command(Array(standard.dropLast())) }
+    reject { try command(standard,32) }
+    let menu = CGRect(x:0,y:0,width:176,height:238)
+    let items = zip(["聊天文件","聊天记录管理","锁定","意见反馈","设置"],[47.0,83,119,155,191])
+        .map { line($0,39,$1,58,menu) }
+    let open = try DownloadLayout(items,in:menu).command(.files)
+    precondition(open == CGPoint(x:68,y:47))
+    reject { try DownloadLayout(Array(items.dropFirst()),in:menu).command(.files) }
+    reject { try DownloadLayout(items,in:menu).command(.download) }
 }

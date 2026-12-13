@@ -16,7 +16,7 @@ work/wechat-cli4x status
 
 ## 原生 MCP
 
-`bin/wechat-cli4x mcp` 通过标准输入输出提供 9 个窗口工具，服务启动和枚举工具不需要登录微信。`MacMCP.swift` 负责协议与参数校验，`SearchPanel.swift` 核对搜索面板与群聊预览位置，`main.swift` 负责窗口操作。窗口版从不读取实时会话索引。无法通过可共享画面确定首行时，需要机主在本机核对。实际提交文字或文件都要求本机确认。`FileTransfer.swift` 负责文件身份校验、独立临时副本、剪贴板和防覆盖保存。支持范围见[保存和发送文件](../README.md#files)。
+`bin/wechat-cli4x mcp` 通过标准输入输出提供 9 个窗口工具，服务启动和枚举工具不需要登录微信。`MacMCP.swift` 负责协议与参数校验，`SearchPanel.swift` 核对搜索面板与群聊预览位置，`main.swift` 负责窗口操作。窗口版从不读取实时会话索引。无法通过可共享画面确定首行时，需要机主在本机核对。实际提交文字或文件都要求本机确认。`FileTransfer.swift` 负责文件身份校验、独立临时副本、剪贴板和防覆盖保存。`AttachmentDownload.swift` 只在“聊天文件”窗口中搜索和请求下载。`DownloadLayout.swift` 独立检查文件名、来源、大小、时间和菜单几何。macOS 14 起文件窗口与弹出菜单通过 ScreenCaptureKit 在内存中识别，macOS 13 使用原有的私有临时目录并在结束时移除截图。支持范围见[保存和发送文件](../README.md#files)。
 
 在仓库根目录执行 `bash install.sh --mac --dry-run` 可检查签名、文件完整性和工具握手。要测试自己编译的版本，请加 `--build`。只检查面板几何时可执行以下命令。
 
@@ -26,7 +26,7 @@ swiftc wechat-cli/src/wx4x/SearchPanel.swift tests/MacLayout.swift -o work/layou
 work/layout-test
 ```
 
-在合成目录和独立剪贴板上检查文件操作，不会打开微信或发送文件。
+使用合成目录、独立剪贴板和合成文字坐标检查文件操作。覆盖下载菜单、过期文件、错误来源、日期、大小及同名冲突，全程不会打开微信或发送文件。
 
 ```bash
 mkdir -p work
@@ -52,3 +52,11 @@ printf '%s\n' '{"chat":"文件传输助手","text":"发送预检","dry_run":true
 - `window_cleanup` 与消息状态分别返回。只有 `closed` 表示已核对目标窗口消失。关闭失败不会重发消息。如果无法确认发出，包含窗口版独立窗口和单向旧接口，程序保留窗口供核对。
 
 详见[安装说明](../README.md)和[发送状态与处理](../README.md#send-status)。
+
+
+### 下载流程验收
+
+- 原版入口为 `wechat_download_file(chat, local_id)`。只有缺少匹配原件且允许自动下载时才使用微信界面。所有参数通过标准输入传递。窗口点击与聊天发送共用 UI 锁，等待落盘时释放 UI 锁。另一个项目请求同一原件时可以共同等待，无需再次操作窗口。
+- 窗口驱动先用合成文字检查连续两次识别。若系统识别器冷启动失败，仅在尚未访问任何窗口时允许以新进程重新初始化一次。进入微信操作后，不自动重放。`inspect_download` 为内部预演，会搜索并核对菜单，停止在下载点击之前。
+- 原版只信任重新扫描后通过大小和摘要检查的真实文件。`download_requested`、`window_cleanup`、`focus_restored` 与 `foreground_ms` 反映界面操作，不构成保存凭据。测试时只用获准的样本，未经许可不要下载私人附件。
+- `python3 -B -m unittest discover -s tests` 覆盖延迟写入、过期状态、结果未知、跨进程互斥、摘要不符和只查缓存。`tests/MacFiles.swift` 还会检查“下载到…”和“打开”等相邻操作不能代替“下载”。
