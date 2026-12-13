@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -284,8 +285,12 @@ print(json.dumps({{"state":"download_requested","download_requested":True,"windo
             with (month / "report (1).pdf").open("ab") as writer:
                 writer.write(b"c")
             complete.append(True)
-        with patch.object(server, "BUNDLED_CLI", str(exe)), patch("attachments.time.sleep", side_effect=finish):
+        # Keep the CLI's subprocess timeout loop on the real clock. Patching
+        # time.sleep globally can append additional bytes before the child exits.
+        with patch.object(server, "BUNDLED_CLI", str(exe)), patch("attachments.time", wraps=time) as clock:
+            clock.sleep.side_effect = finish
             data = self.call("wechat_download_file", chat="b", local_id=10, wait_seconds=4)
+            clock.sleep.assert_called_once()
         self.assertEqual(complete, [True])
         self.assertEqual(data["source"], "wechat_download")
         self.assertTrue(data["verified"] and data["saved"] and data["focus_restored"])

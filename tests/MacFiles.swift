@@ -98,7 +98,8 @@ func attachmentChecks() throws {
 // Synthetic window geometry only. No real Vision, clipboard, AX or WeChat calls.
 func downloadChecks() throws {
     func line(_ value:String,_ x:Double,_ y:Double,_ width:Double,_ frame:CGRect) -> Line {
-        Line(text:value,x:x/frame.width,y:1-(y+7)/frame.height,w:width/frame.width,h:14/frame.height)
+        let w = Double(frame.width), h = Double(frame.height)
+        return Line(text:value, x:x/w, y:1.0-(y+7.0)/h, w:width/w, h:14.0/h)
     }
     func reject<T>(_ operation:() throws -> T) {
         do { _ = try operation(); preconditionFailure("unsafe file selection") }
