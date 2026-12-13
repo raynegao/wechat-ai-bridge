@@ -22,7 +22,7 @@ class FullTests(unittest.TestCase):
         self.repo = self.home / "new Mac 中文"
         (self.repo / "bin").mkdir(parents=True)
         (self.repo / "tools").mkdir()
-        for f in ("server.py", "message_query.py", "full_mode.py", "history_source.py", "tools/install_screen.py", "install.sh"):
+        for f in ("server.py", "attachments.py", "message_query.py", "full_mode.py", "history_source.py", "tools/install_screen.py", "install.sh"):
             shutil.copy2(ROOT / f, self.repo / f)
         self.env = {"HOME": str(self.home), "PATH": os.defpath, "LANG": "en_US.UTF-8"}
         self.cli = self.repo / "bin/wechat-cli4x"
@@ -37,7 +37,8 @@ if (home/'bad-cli').exists(): sys.exit(12)
 action=p['action']
 if action=='status': out={{'state':'ready','accessibility':True}}
 elif action=='open': out={{'state':'window_ready','opened':True,'target_verified':True,'sent':False}}
-elif action=='send': out={{'state':'preflight_ready' if p['dry_run'] else 'cancelled','sent':False}}
+elif action=='download_file': out={{'saved':True}}
+elif action in ('send','send_file'): out={{'state':'preflight_ready' if p['dry_run'] else 'cancelled','sent':False}}
 elif (home/'blocked').exists(): out={{'error':'window_capture_blocked'}}
 else: out={{'source':'ui','pages_read':2,'stop_reason':'page_limit','messages':[{{'text':'old on second page'}}]}}
 print(json.dumps(out))
@@ -85,7 +86,7 @@ print(json.dumps(out))
         return data
 
     def test_standalone_without_sync_or_credentials(self):
-        self.assertEqual(len(self.rpc("tools/list")["tools"]), 7)
+        self.assertEqual(len(self.rpc("tools/list")["tools"]), 9)
         self.assertEqual(self.call("wechat_status")["snapshot"]["state"], "not_configured")
         self.assertEqual(self.call("chat_history", chat="甲")["pages_read"], 2)
         self.assertFalse((self.repo / "plain").exists())
@@ -141,6 +142,44 @@ print(json.dumps(out))
         self.assertEqual(result["ui_attempt"]["error"], "window_capture_blocked")
         self.assertEqual(self.call("chat_history", chat="甲", source="ui")["error"], "window_capture_blocked")
         self.assertEqual(self.call("search_messages", query="车票", source="ui")["error"], "ui_requires_chat")
+
+    def test_portable_file_uses_preflight_confirmation_and_no_implicit_retry(self):
+        args = {"to": "甲", "path": "/example/report.pdf"}
+        self.assertEqual(self.call("wechat_send_file", **args)["state"], "preflight_ready")
+        self.assertEqual(self.call("wechat_send_file", **args, dry_run=False)["error"], "file_preflight_required")
+        self.assertEqual(self.call("wechat_send_file", **args, dry_run=0)["error"], "invalid_dry_run")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(self.call("wechat_send_file", **args, sha256=digest, dry_run=False)["state"], "cancelled")
+        self.assertTrue(self.call("wechat_download_file", file_name="test.txt")["saved"])
+        self.assertIn("error", self.call("wechat_download_file", chat="b", file_name="a"))
+        (self.home / "bad-cli").touch()
+        reply = self.call("wechat_send_file", **args, sha256=digest, dry_run=False)
+        self.assertIsNone(reply["sent"])
+        self.assertFalse(reply["retry"])
+        calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0]["action"], "send_file")
+        self.assertTrue(calls[0]["dry_run"])
+
+    def test_attachment_from_explicit_snapshot_binds_chat_shard_id_and_digest(self):
+        self.assertEqual(self.bind().returncode, 0)
+        table = "Msg_" + hashlib.md5(b"a").hexdigest()
+        xml = ("<appmsg><type>6</type><title>demo.txt</title><appattach><totallen>3</totallen></appattach>"
+               f"<md5>{hashlib.md5(b'abc').hexdigest()}</md5></appmsg>")
+        self.sql(self.snap / "message_2.db", f"INSERT INTO {table} VALUES(2,500,'{xml}',25769803825);")
+        folder = self.snap / "media/file/2026-03"
+        folder.mkdir(parents=True)
+        (folder / "demo.txt").write_bytes(b"abc")
+        row = self.call("chat_history", chat="甲", source="snapshot")["messages"][0]
+        self.assertEqual(row["file_name"], "demo.txt")
+        args = {k: row[k] for k in ("chat", "shard", "local_id")}
+        self.assertEqual(self.call("wechat_download_file", **{**args, "shard": "message_1.db"})["error"],
+                         "snapshot_shard_mismatch")
+        self.assertIn("error", self.call("wechat_download_file", **{**args, "shard": "../message_2.db"}))
+        reply = self.call("wechat_download_file", **args)
+        self.assertEqual(reply["source"], "snapshot")
+        self.assertEqual(Path(reply["path"]).read_bytes(), b"abc")
+        self.assertFalse((self.home / "calls").exists())
 
     def test_invalid_or_encrypted_sources_do_not_replace_selection(self):
         self.assertEqual(self.bind().returncode, 0)

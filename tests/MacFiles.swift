@@ -1,0 +1,95 @@
+import AppKit
+import Foundation
+func attachmentChecks() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        .resolvingSymlinksInPath()
+    let fm = FileManager.default
+    let folder = dir.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_fixture/msg/file/2026-03")
+    try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+    defer { try? fm.removeItem(at:dir) }
+    let file = folder.appendingPathComponent("资料 #1 100%.txt")
+    let bytes = Data("abc".utf8)
+    try bytes.write(to:file)
+    let request: Reply = ["action":"send_file","path":file.path,"chat":"example","dry_run":true]
+    let upload = try VerifiedUpload(request)
+    precondition(upload.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    try upload.put(on:board)
+    precondition(upload.matches(board))
+    let source = try SelectedAttachment.source(file,name:file.lastPathComponent,home:dir)
+    let exported = try SelectedAttachment.save(source,home:dir)
+    let output = URL(fileURLWithPath:exported["path"] as! String)
+    let saved = try Data(contentsOf:output)
+    precondition(exported["sha256"] as? String == upload.sha256 && saved == bytes)
+    let again = try SelectedAttachment.save(source,home:dir)
+    precondition(again["reused"] as? Bool == true)
+    try Data("def".utf8).write(to:output)
+    let conflict = try SelectedAttachment.save(source,home:dir)
+    precondition(conflict["path"] as? String != output.path)
+    let other = folder.appendingPathComponent("other.txt")
+    try bytes.write(to:other)
+    board.clearContents()
+    board.writeObjects([file as NSURL,other as NSURL])
+    precondition(!upload.matches(board))
+    board.clearContents()
+    board.setString(file.path,forType:.string)
+    precondition(!upload.matches(board))
+    let link = folder.appendingPathComponent("link.txt")
+    try fm.createSymbolicLink(at:link,withDestinationURL:file)
+    precondition((try? SelectedAttachment.source(link,name:"link.txt",home:dir)) == nil)
+    precondition((try? SelectedAttachment.source(other,name:file.lastPathComponent,home:dir)) == nil)
+    precondition((try? SelectedAttachment.source(output,name:output.lastPathComponent,home:dir)) == nil)
+    precondition((try? VerifiedUpload(request.merging(["path":link.path]) { _,new in new })) == nil)
+    precondition((try? VerifiedUpload(request.merging(["dry_run":false]) { _,new in new })) == nil)
+    precondition((try? VerifiedUpload(request.merging(["text":"extra"]) { _,new in new })) == nil)
+    precondition(!safeAttachmentName("../test") && !safeAttachmentName(".hidden") && !safeAttachmentName("file\u{202e}txt"))
+    let originalPath = file.path
+    var stagedPath = ""
+    do {
+        let requestLive = request.merging(["dry_run":false,"sha256":upload.sha256]) { _,new in new }
+        let staged = try VerifiedUpload(requestLive)
+        stagedPath = staged.url.path
+        precondition(stagedPath != originalPath && staged.url.lastPathComponent == file.lastPathComponent)
+        precondition(staged.confirmation.contains(originalPath) && !staged.confirmation.contains(stagedPath))
+        let stagedBytes = try Data(contentsOf:staged.url)
+        precondition(stagedBytes == bytes)
+        board.clearContents()
+        board.setString("原剪贴板",forType:.string)
+        let clipboard = try FileClipboard(board)
+        try clipboard.put(staged)
+        let attr = "fixture"
+        guard setxattr(stagedPath,"com.example.wechat-file-test",attr,attr.utf8.count,0,0) == 0
+        else { throw UIProblem("metadata_fixture_failed") }
+        try staged.revalidate()
+        precondition(staged.matches(board))
+        precondition(getxattr(originalPath,"com.example.wechat-file-test",nil,0,0,0) < 0)
+        let wechat = NSPasteboardItem()
+        wechat.setString(staged.url.absoluteString.replacingOccurrences(of:"file:///",with:"file://localhost/"),forType:.fileURL)
+        board.clearContents()
+        board.writeObjects([wechat])
+        try clipboard.verifyCopy(of:staged)
+        clipboard.restore()
+        precondition(board.string(forType:.string) == "原剪贴板")
+        let takeover = try FileClipboard(board)
+        try takeover.put(staged)
+        board.clearContents()
+        board.setString("新内容",forType:.string)
+        precondition((try? takeover.verifyCopy(of:staged)) == nil)
+        takeover.restore()
+        precondition(board.string(forType:.string) == "新内容")
+        let changed = try FileClipboard(board)
+        try changed.put(staged)
+        try staged.put(on:board)
+        try Data("def".utf8).write(to:staged.url)
+        precondition((try? changed.verifyCopy(of:staged)) == nil)
+        changed.restore()
+        precondition(board.string(forType:.string) == "新内容")
+    }
+    precondition(!fm.fileExists(atPath:stagedPath))
+    try Data("xyz".utf8).write(to:file)
+    precondition((try? upload.revalidate()) == nil)
+    let live = request.merging(["dry_run":false,"sha256":upload.sha256]) { _,new in new }
+    precondition((try? VerifiedUpload(live)) == nil)
+    print("离线文件校验、独立剪贴板和防覆盖测试通过。")
+}

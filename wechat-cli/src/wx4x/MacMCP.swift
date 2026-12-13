@@ -5,7 +5,7 @@ import CoreGraphics
 import Foundation
 
 enum MacMCP {
-    static let version = "3.5.0"
+    static let version = "3.6.0"
     static let protocols = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
 
     private struct Tool {
@@ -24,6 +24,16 @@ enum MacMCP {
             self.required = required
         }
 
+        private func maxLength(_ field: String) -> Int {
+            switch field {
+            case "text": return 4000
+            case "path": return 4096
+            case "file_name": return 255
+            case "sha256": return 64
+            default: return 200
+            }
+        }
+
         var schema: Reply {
             var properties = Reply()
             for field in fields {
@@ -32,14 +42,14 @@ enum MacMCP {
                 case "dry_run": rule = ["type":"boolean", "default":true, "description":"默认仅预检，实际提交还需机主在 Mac 上确认。"]
                 case "pages": rule = ["type":"integer", "minimum":1, "maximum":12]
                 case "limit": rule = ["type":"integer", "minimum":1, "maximum":100]
-                default: rule = ["type":"string", "minLength":1, "maxLength":field == "text" ? 4000 : 200]
+                default: rule = ["type":"string", "minLength":1, "maxLength":maxLength(field)]
                 }
                 properties[field] = rule
             }
             return ["name":name, "description":description,
                     "inputSchema":["type":"object", "properties":properties,
                                    "required":required, "additionalProperties":false] as Reply,
-                    "annotations":["readOnlyHint":!["send","open"].contains(action),
+                    "annotations":["readOnlyHint":!["send","open","send_file","download_file"].contains(action),
                                    "destructiveHint":false]]
         }
 
@@ -59,12 +69,15 @@ enum MacMCP {
                     input[field] = n
                 default:
                     guard let s = value as? String, !strictText(s).isEmpty,
-                          !s.contains("\0"), s.unicodeScalars.count <= (field == "text" ? 4000 : 200)
+                          !s.contains("\0"), s.unicodeScalars.count <= maxLength(field)
                     else { throw UIProblem("invalid_" + field) }
                     input[field == "to" ? "chat" : field] = s
                 }
             }
-            if action == "send" && input["dry_run"] == nil { input["dry_run"] = true }
+            if ["send","send_file"].contains(action) && input["dry_run"] == nil { input["dry_run"] = true }
+            if action == "send_file" && explicitlyLive(input) && (input["sha256"] as? String)?.count != 64 {
+                throw UIProblem("file_preflight_required")
+            }
             return input
         }
     }
@@ -75,6 +88,10 @@ enum MacMCP {
              ["to"],["to"]),
         Tool("wechat_send_message","send","单条纯文本，to 使用完整且唯一的会话标题。默认只预检。本人确认对象和全文后才可传 dry_run=false。实发按需开窗，机主须在本机确认。sent=null 时核对微信，禁止自动重发。",
              ["to","text","dry_run"],["to","text"]),
+        Tool("wechat_send_file","send_file","发送一个本地普通文件。to 为完整会话名，path 为绝对路径。默认只预检。本人确认后传 dry_run=false 及预检的 file.sha256，Mac 还会弹窗确认。结果不明禁止自动重发。",
+             ["to","path","sha256","dry_run"],["to","path"]),
+        Tool("wechat_download_file","download_file","机主先在微信下载并复制一个文件，传完整 file_name 将该文件另存到下载目录的 WeChat Files。仅核对选中的本机文件，不查询聊天库。",
+             ["file_name"],["file_name"]),
         Tool("wechat_read_screen","read","读取当前会话可见内容。",["limit"]),
         Tool("list_chats","chats","仅列出当前微信侧栏可见的会话标题。",["limit"]),
         Tool("chat_history","history","核实指定会话，在微信窗口向上翻页。只覆盖已读取的页面。",["chat","limit","pages"],["chat"]),
@@ -95,6 +112,10 @@ enum MacMCP {
         "window_not_verified":"未确认唯一的目标独立窗口。请核对完整标题、窗口和权限。",
         "user_input_detected":"检测到用户操作，已停止。请检查微信是否留下草稿。",
         "existing_draft":"已保留旧草稿。请先处理已有内容。",
+        "select_wechat_file":"请在 Mac 微信下载原件，复制单个文件并传入完整文件名。若微信未提供文件链接，可在访达中复制该微信原件。",
+        "file_export_failed":"请检查微信原件及下载目录的访问权限和磁盘空间。",
+        "file_preflight_required":"请先预检，并在确认收件人及文件后传回 file.sha256。",
+        "file_changed":"文件已变，请重新预检并确认。",
         "send_outcome_unknown":"没有足够证据确认发出。请查看原会话，不要自动重发。"
     ]
 
@@ -158,7 +179,7 @@ enum MacMCP {
         var result: Reply
         do { result = try native(input) }
         catch {
-            if tool.action == "send" && explicitlyLive(input) {
+            if ["send","send_file"].contains(tool.action) && explicitlyLive(input) {
                 result = ["error":"send_outcome_unknown","sent":NSNull(),"retry":false]
             } else { throw UIProblem("window_tool_unavailable") }
         }

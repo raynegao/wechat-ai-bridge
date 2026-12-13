@@ -41,3 +41,7 @@ jobs:
           bash install.sh --mac --build --dry-run
           swiftc wechat-cli/src/wx4x/SearchPanel.swift tests/MacLayout.swift -o "$RUNNER_TEMP/verify-layout"
           "$RUNNER_TEMP/verify-layout"
+      - name: 用合成文件和独立剪贴板检查收发
+        run: |
+          swiftc -D TEST_ATTACHMENTS wechat-cli/src/wx4x/*.swift tests/MacFiles.swift -o "$RUNNER_TEMP/verify-files"
+          "$RUNNER_TEMP/verify-files"

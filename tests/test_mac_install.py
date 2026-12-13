@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "bin/wechat-cli4x"
 LAUNCHER = "安装微信MCP.command"
 TOOLS = {"wechat_status", "wechat_read_screen", "wechat_send_message", "wechat_open_chat",
-         "list_chats", "search_messages", "chat_history"}
+         "list_chats", "search_messages", "chat_history", "wechat_send_file", "wechat_download_file"}
 
 
 class DistributionTests(unittest.TestCase):
@@ -115,10 +115,13 @@ esac
 
         messages = self.rpc([request(1, "initialize"), '{"jsonrpc":"2.0","method":"notifications/initialized"}',
                              request(2, "tools/list"), request(3, "ping")])
-        self.assertEqual(messages[0]["result"]["serverInfo"]["version"], "3.5.0")
+        self.assertEqual(messages[0]["result"]["serverInfo"]["version"], "3.6.0")
         available = {t["name"]: t for t in messages[1]["result"]["tools"]}
         self.assertEqual(set(available), TOOLS)
         self.assertIs(available["wechat_send_message"]["inputSchema"]["properties"]["dry_run"]["default"], True)
+        self.assertIs(available["wechat_send_file"]["inputSchema"]["properties"]["dry_run"]["default"], True)
+        for tool in ("wechat_send_file", "wechat_download_file"):
+            self.assertFalse(available[tool]["annotations"]["readOnlyHint"])
         self.assertEqual(set(available["wechat_open_chat"]["inputSchema"]["properties"]), {"to"})
         self.assertEqual(messages[2]["result"], {})
 
@@ -145,6 +148,11 @@ esac
         base = {"jsonrpc": "2.0", "method": "tools/call"}
         lines = [json.dumps({**base, "params": {"name": "wechat_status"}}), "invalid"]
         for i, (tool, args) in enumerate((
+            ("wechat_send_file", {"dry_run": 0, "to": "a", "path": "/test"}),
+            ("wechat_send_file", {"dry_run": False, "to": "a", "path": "/test"}),
+            ("wechat_send_file", {"dry_run": "false", "to": "a", "path": "/test"}),
+            ("wechat_send_file", {"to": "a", "path": "/test", "text": "extra"}),
+            ("wechat_download_file", {"file_name": "demo", "path": "/test"}),
             ("wechat_send_message", {"dry_run": 0, "to": "a", "text": "test"}),
             ("wechat_send_message", {"dry_run": "false", "to": "a", "text": "test"}),
             ("wechat_open_chat", {"to": "a", "text": "test"}),

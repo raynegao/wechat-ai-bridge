@@ -38,7 +38,7 @@ case "$1" in
 esac
 """)
         self.cli.chmod(0o700)
-        for name in ("server.py", "message_query.py", "history_source.py", "full_mode.py"):
+        for name in ("server.py", "attachments.py", "message_query.py", "history_source.py", "full_mode.py"):
             shutil.copyfile(ROOT / name, self.root / name)
         for script in ("sync.sh", "sync-wecom.sh"):
             (self.root / script).write_text('touch "$HOME/sync-ran"\nexit 1\n')
@@ -68,7 +68,7 @@ esac
                 self.assertNotIn("chat", tools["wechat_read_screen"]["inputSchema"]["properties"])
                 self.assertEqual(body(status)["mode"], "screen_only")
             else:
-                self.assertEqual(len(tools), 16)
+                self.assertEqual(len(tools), 18)
                 self.assertIn("wechat_open_chat", tools)
                 self.assertEqual(body(status)["db_missing"], ["message_0.db", "contact.db"])
             self.assertEqual(body(status)["state"], "ready")
@@ -81,6 +81,8 @@ esac
     def test_direct_calls_cannot_bypass_read_only(self):
         (self.root / "wecom_keys.json").touch()
         requests = [call("wechat_send_message", to="demo", text="test"),
+                    call("wechat_send_file", to="a", path="/example", dry_run=False),
+                    call("wechat_download_file", chat="a", local_id=1),
                     call("list_chats"), call("wecom_list_chats"), call("wechat_open_chat", to="demo"),
                     call("wechat_read_screen", chat="demo"), call("wechat_status", debug=True)]
         for invalid in (False, 0, 51, "--chat", None):

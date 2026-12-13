@@ -1,4 +1,4 @@
-"""Regression tests for the original 16-tool profile. No personal data or WeChat needed."""
+"""Regression tests for the original 18-tool profile. No personal data or WeChat needed."""
 
 import fcntl
 import hashlib
@@ -94,6 +94,144 @@ class LocalTests(unittest.TestCase):
         data = json.loads(result["content"][0]["text"])
         self.assertFalse(result.get("isError"), data)
         return data
+
+    @staticmethod
+    def attachment_xml(name="report.pdf", data=b"abc"):
+        return (f"<msg><appmsg><type>6</type><title><![CDATA[{name}]]></title>"
+                f"<appattach><totallen>{len(data)}</totallen></appattach>"
+                f"<md5>{hashlib.md5(data).hexdigest()}</md5></appmsg></msg>")
+
+    def test_attachment_listing_ignores_links_and_uses_verified_cache(self):
+        media = self.root / "media"
+        month = media / "file/2026-03"
+        month.mkdir(parents=True)
+        (month / "report (1).pdf").write_bytes(b"abc")
+        self.add("b", [(10, 410, self.attachment_xml())], kind=server.FILE_TYPE)
+        self.add("b", [(11, 411, self.attachment_xml()), (12, 412, self.attachment_xml().replace(
+            "<type>6", "<type>5"))], kind=49)
+        with patch.object(server, "MEDIA_DIR", str(media)):
+            page = self.call("chat_media", chat="Beta", type="file", limit=1)
+            self._maybe_sync.assert_called_with(db_only=True)
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["media"][0]["state"], "verified")
+            self.assertEqual(page["media"][0]["local_id"], 11)
+            second = self.call("chat_media", chat="b", type="file", limit=1, cursor=page["next_cursor"])
+            self.assertEqual([x["local_id"] for x in second["media"]], [10])
+            info = self.call("get_media", chat="b", local_id=10)
+            self.assertEqual(info["file_name"], "report.pdf")
+            self.assertEqual(info["size_bytes"], 3)
+            self.assertTrue(Path(info["path"]).samefile(month / "report (1).pdf"))
+            saved = self.call("wechat_download_file", chat="Beta", local_id=10)
+            self.assertEqual(Path(saved["path"]), Path.home() / "Downloads/WeChat Files/report.pdf")
+            self.assertEqual(Path(saved["path"]).read_bytes(), b"abc")
+            hist = self.call("chat_history", chat="b", limit=4)["messages"]
+            self.assertEqual(hist[2]["local_id"], 10)
+            self.assertEqual(hist[2]["md5"], info["md5"])
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_download_rejects_partial_chat_nonfiles_and_unsafe_input(self):
+        self.add("b", [(10, 401, self.attachment_xml("../bad.txt"))], kind=server.FILE_TYPE)
+        for args, code in (({"chat": "Bet", "local_id": 10}, "exact_chat_required"),
+                           ({"chat": "b", "local_id": 10}, "unsafe_file_name"),
+                           ({"chat": "b", "local_id": 4}, "not_file_message"),
+                           ({"chat": "b", "local_id": 99}, "message_not_found"),
+                           ({"chat": "b", "local_id": 10, "wait_seconds": True}, "invalid_wait_seconds"),
+                           ({"chat": "b", "local_id": 10, "url": "invalid"}, "unexpected_or_missing_argument")):
+            result = server.call_tool("wechat_download_file", args)
+            self.assertEqual(result["error"], code)
+        self.assertEqual(server.call_tool("get_media", {"chat": "a", "local_id": 1})["error"], "not_media_message")
+        self._run_cli.assert_not_called()
+        self._submit_once.assert_not_called()
+
+    def test_send_file_preflight_and_fingerprint_are_mandatory(self):
+        path = self.root / "report.pdf"
+        path.write_bytes(b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        self._run_cli.return_value = {"state": "auto_open_available", "auto_open": True, "target_verified": False,
+                                      "dry_run": True, "sent": False, "file_preflight": True, "file": {"sha256": digest}}
+        args = {"to": "Beta", "path": str(path)}
+        dry = self.call("wechat_send_file", **args)
+        self.assertFalse(dry["sent"])
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["file"]["sha256"], digest)
+        self.assertEqual(dry["target"]["username"], "b")
+        self.assertNotIn(str(path), str(self._run_cli.call_args.args))
+        self.assertEqual(self._run_cli.call_args.kwargs["payload"]["action"], "send_file")
+        self._maybe_sync.assert_not_called()
+        for flags in ({"dry_run": 0}, {"dry_run": "false"}, {"dry_run": False},
+                      {"dry_run": False, "sha256": "0"*64}, {"dry_run": False, "sha256": digest, "text": "extra"},
+                      {"path": "relative"}, {"sha256": "x"*64}, {"to": "Bet"}):
+            self.assertIn("error", server.call_tool("wechat_send_file", {**args, **flags}))
+        path.write_bytes(b"xyz")
+        changed = server.call_tool("wechat_send_file", {**args, "dry_run": False, "sha256": digest})
+        self.assertEqual(changed["error"], "file_changed")
+        self._submit_once.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_file_driver_must_acknowledge_capability_and_digest(self):
+        path = self.root / "file.txt"
+        path.write_bytes(b"abc")
+        for extra in ({}, {"file_preflight": True, "file": {"sha256": "a" * 64}}):
+            self._run_cli.return_value = {"state": "preflight_ready", "target_verified": True,
+                                          "dry_run": True, "sent": False, **extra}
+            reply = server.call_tool("wechat_send_file", {"to": "b", "path": str(path)})
+            self.assertIn(reply["error"], ("file_changed", "file_driver_update_required"))
+        self._submit_once.assert_not_called()
+
+    def test_only_exact_completed_fresh_outgoing_file_is_a_receipt(self):
+        table = self.table("b")
+        self.execute(self.msg, [(f"ALTER TABLE {table} ADD COLUMN {col}", ())
+                                for col in ("status", "upload_status", "server_id")])
+        query = (f'INSERT INTO "{table}"(local_id,local_type,real_sender_id,create_time,message_content,'
+                 'status,upload_status,server_id) VALUES(?,?,?,?,?,?,?,?)')
+        xml = self.attachment_xml()
+        ref = server.parse_reference(xml, server.FILE_TYPE)
+        bad = [(1, 3, 500, xml, 2, 2, 1),
+               (server.FILE_TYPE, 4, 500, xml, 2, 2, 1),
+               (server.FILE_TYPE, 3, 499, xml, 2, 2, 1),
+               (server.FILE_TYPE, 3, 500, xml, 2, 0, 1),
+               (server.FILE_TYPE, 3, 500, xml, 2, 2, 0),
+               (server.FILE_TYPE, 3, 500, xml, 3, 2, 1),
+               (server.FILE_TYPE, 3, 500, self.attachment_xml("other.pdf"), 2, 2, 1),
+               (server.FILE_TYPE, 3, 500, self.attachment_xml(data=b"xyz"), 2, 2, 1)]
+        self.execute(self.msg, [(query, (idx, *row)) for idx, row in enumerate(bad, 6)])
+        self.assertIsNone(server._find_sent_file("b", ref, 500, 5))
+        self.execute(self.msg, [(query, (55, server.FILE_TYPE, 3, 500, xml, 2, 2, 1))])
+        self.assertIsNone(server._find_sent_file("b", ref, 500, 55))
+        result = server._verify_sent("b", ref, 500, 1, 5)
+        self.assertTrue(result["verified"] and result["upload_complete"])
+        self.assertEqual(result["local_id"], 55)
+
+    def test_file_send_unknown_never_retries_or_closes(self):
+        path = self.root / "sample.docx"
+        path.write_bytes(b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        args = {"to": "b", "path": str(path), "sha256": digest, "dry_run": False}
+        proc = object()
+        reply = {"submitted": True, "result": "submitted", "route": "window_keyboard",
+                 "file_verified": True, "draft_verified": True}
+        for verified in (False, True):
+            self._submit_once.reset_mock()
+            self._submit_once.return_value = (reply, proc)
+            with patch.object(server, "_verify_sent", return_value={"verified": verified}) as verify, \
+                    patch.object(server, "_finish_send", return_value="closed" if verified else "not_confirmed") as finish:
+                result = server.call_tool("wechat_send_file", args)
+                self.assertIs(result["sent"], True if verified else None)
+                self.assertIs(result["retry"], False)
+                self._submit_once.assert_called_once()
+                self.assertNotIn("text", self._submit_once.call_args.args[0])
+                self.assertEqual(verify.call_args.args[1].name, path.name)
+                finish.assert_called_once_with(proc, verified)
+        self._submit_once.return_value = ({"submitted": False, "error": "existing_draft"}, None)
+        with patch.object(server, "_verify_sent") as verify:
+            self.assertFalse(server.call_tool("wechat_send_file", args)["sent"])
+            verify.assert_not_called()
+        self._submit_once.return_value = ({"result": "local_echo_confirmed"}, None)
+        self.assertIsNone(server.call_tool("wechat_send_file", {**args, "verify_timeout": 0})["sent"])
+        self.assertNotIn(digest, self.log.read_text())
+        self.assertNotIn(path.name, self.log.read_text())
+        self.assertNotIn("Beta", self.log.read_text())
 
     def test_literal_casefold_and_scoped_results(self):
         search = lambda q, **params: self.call("search_messages", query=q, **params)

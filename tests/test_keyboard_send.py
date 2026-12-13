@@ -103,6 +103,26 @@ class NativeInputTests(unittest.TestCase):
         for token in ("mouseEventSource:", "targetClick(", "ensureChat(", "screenPoint(", "scrollWheelEvent2Source:"):
             self.assertNotIn(token, send)
 
+    def test_attachments_require_a_single_exact_file_and_never_drive_the_pointer(self):
+        swift = (ROOT / "wechat-cli/src/wx4x/FileTransfer.swift").read_text(encoding="utf-8")
+        for token in ("mouseEvent", "postToPid", ".post(tap:", "targetClick(", "processKey(",
+                      "CGWarpMouseCursorPosition", "CGDisplayMoveCursorToPoint", "NSWorkspace.shared.open"):
+            self.assertNotIn(token, swift)
+        paste = swift.split("func pasteVerifiedFile(", 1)[1].split("enum SelectedAttachment", 1)[0]
+        self.assertEqual(paste.count("target.key(9,"), 1)
+        self.assertEqual(paste.count("target.key(36,"), 1)
+        before = paste.split("target.key(36,", 1)[0]
+        self.assertLess(before.index("try target.verify(input)"), before.index("try clip.put(file)"))
+        self.assertLess(before.index("target.key(8,"), before.index("try clip.verifyCopy(of:file)"))
+        self.assertIn("try file.revalidate()", before.split("try clip.verifyCopy(of:file)", 1)[1])
+        self.assertIn("defer { clip.restore() }", before)
+        self.assertIn('"retry":false', paste)
+        editor = self.source.split("func keyboardSend(", 1)[1].split("func portableOpen(", 1)[0]
+        self.assertLess(editor.index('UIProblem("existing_draft")'), editor.index("try pasteVerifiedFile("))
+        self.assertLess(editor.index("try pasteVerifiedFile("), editor.index("clip.set(text)"))
+        self.assertNotIn("target.key(", swift.split("enum SelectedAttachment", 1)[1])
+        self.assertIn('if file != nil { throw UIProblem("open_detached_chat") }', self.source)
+
     def test_auto_open_never_uses_global_mouse_input_or_return(self):
         opener = self.source.split("extension ChatSurface {", 1)[1].split("struct ChatWindow {", 1)[0]
         self.assertIn("NSEvent.mouseEvent(", opener)

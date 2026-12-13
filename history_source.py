@@ -8,10 +8,11 @@ import os
 import re
 import sqlite3
 import tempfile
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from functools import lru_cache
 from pathlib import Path
 
+from attachments import FILE_TYPES, Cache, parse_reference
 from message_query import Source, cursor_for, fetch_rows, newest, parse_cursor
 
 try:
@@ -123,6 +124,12 @@ def remember(root):
             name.unlink(missing_ok=True)
 
 
+def snapshot_reference(raw, kind):
+    if isinstance(raw, bytes):
+        raw = decode_frame(raw) if ZSTD_MAGIC in raw else raw.decode("utf-8", "replace")
+    return parse_reference(raw, kind)
+
+
 class Snapshot:
     def __init__(self, root):
         if root is None:
@@ -199,6 +206,26 @@ class Snapshot:
                     chats.setdefault(u, (contacts.get(u, u), tbl, []))[2].append(name)
         return chats
 
+    def download(self, chat, shard, local_id, destination_dir=None):
+        # local_id is unique only within this account, table and shard.
+        catalog = self.catalog()
+        matches = [chat] if chat in catalog else [key for key, value in catalog.items() if value[0] == chat]
+        if len(matches) != 1:
+            raise ValueError("chat_ambiguous" if matches else "chat_not_found")
+        _, table, parts = catalog[matches[0]]
+        if shard not in parts:
+            raise ValueError("snapshot_shard_mismatch")
+        db = self.parts[shard]
+        self._table(db, table, ("local_id", "message_content", "local_type"))
+        rows = db.execute(f'SELECT message_content, local_type FROM "{table}" WHERE local_id=? LIMIT 2',
+                          (local_id,)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("message_not_found" if not rows else "ambiguous_file_message")
+        ref = snapshot_reference(*rows[0])
+        cache = Cache([self.root / "media/file", self.root / "msg/file"])
+        data = cache.export(ref, destination_dir)
+        return {**data, "source": "snapshot", "shard": shard, "local_id": local_id}
+
     def query(self, method, chat, query, limit, since, before, decode, cursor=None):
         chats = self.catalog()
         if method == "list_chats":
@@ -240,7 +267,11 @@ class Snapshot:
             text, _, decoded = decode(raw, kind, needle, render=True)
             if not query:
                 undecoded += int(not decoded)
-            messages.append({"chat": uid, "display": chats[uid][0], "ts": ts, "id": ident,
+            info = {}
+            if kind in FILE_TYPES:
+                with suppress(ValueError):
+                    info = {"local_id": ident, **snapshot_reference(raw, kind).summary()}
+            messages.append({**info, "chat": uid, "display": chats[uid][0], "ts": ts, "id": ident,
                              "shard": shard, "text": text})
         return {"source": "snapshot", "shards": len(self.parts), "messages": messages,
                 "undecoded_scanned": undecoded, "has_more": len(keys) > limit,

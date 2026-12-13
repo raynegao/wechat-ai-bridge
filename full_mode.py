@@ -34,6 +34,14 @@ TOOLS = [
     tool("list_chats", "列出已授权快照中的会话。未配置快照时无法枚举所有会话。", {"limit": LIMIT}),
     tool("wechat_open_chat", "用完整且唯一的会话标题打开或复用独立窗口。可能改变排序和未读状态。只开窗，不输入或发送消息。",
          {"to": STRING}, ["to"], read=False),
+    tool("wechat_download_file", "保存单个普通附件。使用绑定快照时传 chat、shard、local_id，可指定绝对目录 destination_dir。使用微信窗口时先下载并复制文件，只传 file_name。默认保存到下载目录的 WeChat Files。",
+         {"file_name": {"type": "string", "minLength": 1, "maxLength": 255}, "chat": STRING,
+          "shard": STRING, "local_id": {"type": "integer", "minimum": 1},
+          "destination_dir": {"type": "string", "minLength": 1, "maxLength": 4096}}, read=False),
+    tool("wechat_send_file", "发送一个本地普通文件。to 为完整会话名，path 为绝对路径。默认只预检。本人确认后传 dry_run=false 及预检的 file.sha256，Mac 还会弹窗确认。结果不明禁止自动重发。",
+         {"to": STRING, "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+          "dry_run": {"type": "boolean", "default": True}}, ["to", "path"], read=False),
     tool("wechat_send_message", "单条纯文本发送。to 须为完整会话标题。默认只预检。实发按需自动开窗，不移动鼠标，会短暂切换焦点。"
          "实际发送会在本机显示收件人和全文供机主确认。结果未知时不要自动重发。",
          {"to": STRING, "text": {"type": "string", "minLength": 1, "maxLength": 4000},
@@ -68,6 +76,10 @@ HINTS = {
     "clipboard_changed": "剪贴板在操作中发生变化，已中止。请先检查输入框。",
     "existing_draft": "已保留当前草稿。请本人处理后再发送。",
     "draft_not_verified": "未按发送键。请本人检查输入框中可能留下的草稿。",
+    "select_wechat_file": "请在 Mac 微信下载原件，复制单个文件并传入完整文件名。若微信未提供文件链接，可在访达中复制该微信原件。",
+    "file_export_failed": "请检查微信原件及下载目录的访问权限和磁盘空间。",
+    "file_preflight_required": "请先预检，并在确认收件人及文件后传回 file.sha256。",
+    "file_changed": "文件已变，请重新预检并确认。",
     "send_outcome_unknown": "发送结果未知。请先在微信里查看，不要自动重发。",
     "snapshot_not_configured": "尚未绑定本人选定的可读快照。可指定 chat，在微信界面逐页查找。",
 }
@@ -88,7 +100,7 @@ def validate(name, args):
         if s["type"] == "boolean" and type(v) is not bool:
             raise ValueError("invalid_" + k)
         if s["type"] == "string" and (not isinstance(v, str) or not v.strip() or
-                len(v) > s.get("maxLength", 4000) or "\0" in v or ("enum" in s and v not in s["enum"])):
+                not s.get("minLength", 1) <= len(v) <= s.get("maxLength", 4000) or "\0" in v or ("enum" in s and v not in s["enum"])):
             raise ValueError("invalid_" + k)
 
 
@@ -123,7 +135,7 @@ class FullMode:
 
     def native(self, payload):
         # Keep messages and contact names off the process command line and stderr.
-        submitting = payload.get("action") == "send" and not payload.get("dry_run", True)
+        submitting = payload.get("action") in ("send", "send_file") and not payload.get("dry_run", True)
         try:
             proc = subprocess.run([self.cli, "portable"], input=json.dumps(payload),
                                   capture_output=True, text=True, timeout=115, check=False)
@@ -159,6 +171,27 @@ class FullMode:
                 if not isinstance(code, str) or code not in HINTS:
                     code = "window_not_verified"
                 return {"error": code, "sent": False, "target_verified": False, "retry": False, "hint": HINTS[code]}
+            if name == "wechat_download_file":
+                if set(args) == {"file_name"}:
+                    with ui_lock():
+                        return self.native({"action": "download_file", "file_name": args["file_name"]})
+                if "file_name" in args or not {"chat", "shard", "local_id"} <= args.keys():
+                    return {"error": "invalid_download_selection", "saved": False}
+                try:
+                    with Snapshot(configured()) as db:
+                        return db.download(**args)
+                except (OSError, sqlite3.Error):
+                    return {"error": "file_export_failed", "saved": False}
+            if name == "wechat_send_file":
+                dry = args.get("dry_run", True)
+                if not dry and not args.get("sha256"):
+                    return {"error": "file_preflight_required", "sent": False, "retry": False,
+                            "hint": HINTS["file_preflight_required"]}
+                payload = {"action": "send_file", "chat": args["to"], "path": args["path"], "dry_run": dry}
+                if "sha256" in args:
+                    payload["sha256"] = args["sha256"]
+                with ui_lock():
+                    return self.native(payload)
             if name == "wechat_send_message":
                 with ui_lock():
                     return self.native({"action": "send", "chat": args["to"], "text": args["text"],

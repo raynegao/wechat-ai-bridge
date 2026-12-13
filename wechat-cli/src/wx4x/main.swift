@@ -146,8 +146,9 @@ func screenPoint(_ win: Win, nx: Double, nyTop: Double) -> CGPoint {
             y: win.bounds.origin.y + nyTop * win.bounds.height)
 }
 final class Clip {
-    private let pb = NSPasteboard.general
+    private let pb: NSPasteboard
     private var saved: [NSPasteboardItem] = []
+    init(_ board: NSPasteboard = .general) { pb = board }
     func save() throws {
         let items = pb.pasteboardItems ?? []
         guard !items.isEmpty || (pb.types ?? []).isEmpty else { throw UIProblem("clipboard_unavailable") }
@@ -501,15 +502,17 @@ func scanHistory(_ pages: Int, _ limit: Int, _ query: String,
 // Closing or timing out never approves an action. A text request always shows
 // both the exact title and the complete message in a local confirmation.
 func approvePortable(_ chat: String, text: String?, checkRow: Bool,
-                     returnTo: NSRunningApplication? = nil) -> Bool {
+                     returnTo: NSRunningApplication? = nil, file: Bool = false) -> Bool {
     let host = NSApplication.shared
     let previous = returnTo ?? NSWorkspace.shared.frontmostApplication
     host.setActivationPolicy(.accessory)
     host.activate(ignoringOtherApps: true)
     let alert = NSAlert()
     alert.messageText = text == nil ? "打开「" + chat + "」的独立窗口？" : "给「" + chat + "」发一条微信消息？"
+    if file { alert.messageText = "给「" + chat + "」发送这个文件？" }
     let question = checkRow ? "请看微信左侧会话列表，确认第一行的头像和完整标题是目标。若有同名、位置变化或看不清，请取消。\n" : ""
     alert.informativeText = question + (text == nil ? "本次只打开窗口，不输入消息。" : "请核对收件人、全文和输入框。若有同名联系人、旧草稿或附件，请取消。")
+    if file { alert.informativeText = question + "请核对收件人、文件路径、大小和内容。若有同名、草稿或附件，请取消。" }
     if let text = text {
         let scroller = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: 130))
         let view = NSTextView(frame: scroller.bounds)
@@ -1167,6 +1170,7 @@ func idleInput() throws -> [UInt32] {
 // Keep the exact AX object alive until the original MCP process acknowledges
 // its own new outgoing row. There is no general "close this title" command.
 final class PendingClose {
+    var attachment: TransferCopy?
     private var target: ChatWindow?
     private var frame: CGRect?
     private var input: [UInt32] = []
@@ -1276,6 +1280,7 @@ final class PendingClose {
             if ready > 0 {
                 var byte: UInt8 = 0
                 guard read(STDIN_FILENO, &byte, 1) == 1, byte == UInt8(ascii: "C") else { return "not_confirmed" }
+                attachment?.remove()
                 return cancelled ? "user_active" : closeOriginal(chat)
             }
             if ready < 0 && errno != EINTR { return "not_confirmed" }
@@ -1285,7 +1290,8 @@ final class PendingClose {
     }
 }
 
-func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: PendingClose?) throws -> Reply {
+func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: PendingClose?,
+                  file: VerifiedUpload? = nil) throws -> Reply {
     let app = target.app
     guard hardwareInput() == input, !app.isTerminated else { throw UIProblem("user_input_detected") }
     let prior = app.isActive ? axValue(target.owner, "AXFocusedWindow") : nil
@@ -1345,6 +1351,9 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
     let occupied = try enabled(actions, "C") || enabled(actions, "X")
     try target.key(124, input)  // collapse selection before inserting anything
     guard !occupied else { throw UIProblem("existing_draft") }
+    if let file = file {
+        return try pasteVerifiedFile(file,target:target,input:input,actions:actions,cleanup:cleanup)
+    }
 
     let board = NSPasteboard.general
     let originalVersion = board.changeCount
@@ -1390,7 +1399,8 @@ func keyboardSend(_ target: ChatWindow, text: String, input: [UInt32], cleanup: 
 
 // A portable client may use only the window UI and local confirmation.
 // The separate open-only command passes no text, even during confirmation.
-func portableOpen(_ app: NSRunningApplication, title: String, text: String? = nil, dry: Bool = false) throws -> Reply {
+func portableOpen(_ app: NSRunningApplication, title: String, text: String? = nil, dry: Bool = false,
+                  file: VerifiedUpload? = nil) throws -> Reply {
     guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
     if text == nil, try ChatWindow.locate(app,title:title) != nil {
         return ["state":"window_ready", "opened":false, "target_verified":true, "sent":false]
@@ -1407,7 +1417,7 @@ func portableOpen(_ app: NSRunningApplication, title: String, text: String? = ni
     do {
         target = try opener.openPortable(&input,previous:previous) { needsRowCheck in
             if !needsRowCheck && text == nil { return nil }
-            return approvePortable(title,text:text,checkRow:needsRowCheck,returnTo:previous)
+            return approvePortable(title,text:text,checkRow:needsRowCheck,returnTo:previous,file:file != nil)
         }
     } catch let problem as UIProblem where problem.code == "cancelled" {
         return ["state":"cancelled", "sent":false, "target_verified":false, "retry":false]
@@ -1416,7 +1426,7 @@ func portableOpen(_ app: NSRunningApplication, title: String, text: String? = ni
         return ["state":"window_ready", "opened":true, "target_verified":true, "sent":false]
     }
     try target.verifyIdentity(input,front:previous)
-    var reply = try keyboardSend(target,text:text,input:input,cleanup:nil)
+    var reply = try keyboardSend(target,text:text,input:input,cleanup:nil,file:file)
     reply["opened"] = true
     return reply
 }
@@ -1424,7 +1434,8 @@ func portableOpen(_ app: NSRunningApplication, title: String, text: String? = ni
 // Only the checked opening step may send a window-local selection event.
 // The editor still receives only the verified per-process keystrokes below.
 func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
-                 _ text: String, dry: Bool, confirm: Bool, cleanup: PendingClose? = nil, token: String? = nil) throws -> Reply {
+                 _ text: String, dry: Bool, confirm: Bool, cleanup: PendingClose? = nil, token: String? = nil,
+                 file: VerifiedUpload? = nil) throws -> Reply {
     guard !strictText(chat).isEmpty, !strictText(text).isEmpty, text.count <= 4000,
           !text.contains("\0") else { throw UIProblem("invalid_send_request") }
     var previous = NSWorkspace.shared.frontmostApplication
@@ -1447,13 +1458,15 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
             return ["state":"preflight_ready", "route":"window_keyboard", "dry_run":true,
                     "sent":false, "target_verified":true, "draft_checked":false]
         }
-        if confirm && !approveSend(chat, text) { return ["state":"cancelled", "sent":false] }
-        return try keyboardSend(target, text: text, input: prepareFocus(), cleanup: cleanup)
+        if confirm && !approvePortable(chat,text:text,checkRow:false,file:file != nil) {
+            return ["state":"cancelled", "sent":false]
+        }
+        return try keyboardSend(target, text: text, input: prepareFocus(), cleanup: cleanup, file: file)
     }
     // A portable installation uses the UI only, never the live account index.
     // Retain the checked main-window fallback for unsupported WeChat versions.
     if confirm {
-        do { return try portableOpen(app,title:chat,text:text,dry:dry) }
+        do { return try portableOpen(app,title:chat,text:text,dry:dry,file:file) }
         catch let e as UIProblem where e.code == "open_detached_chat" { }
     }
     // Preflight probes capabilities without activating WeChat or changing the clipboard.
@@ -1477,7 +1490,7 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
             }
             guard NSWorkspace.shared.frontmostApplication == previous, hardwareInput() == input
             else { throw UIProblem("user_input_detected") }
-            var reply = try keyboardSend(target,text:text,input:input,cleanup:cleanup)
+            var reply = try keyboardSend(target,text:text,input:input,cleanup:cleanup,file:file)
             reply["opened"] = true
             return reply
         } catch let problem as UIProblem where problem.code == "open_detached_chat" && focusStamp == nil {
@@ -1487,6 +1500,8 @@ func guardedSend(_ app: NSRunningApplication, _ win: Win, _ chat: String,
     // Main-window fallback is restricted to the already open, exactly matched chat.
     // It may be unavailable on versions of WeChat which suppress screen sharing.
 
+    // Never use text OCR, type a path or fall back to the main window for attachments.
+    if file != nil { throw UIProblem("open_detached_chat") }
     func usable() throws -> [Line] {
         let lines = try checkedFrame(win, chat: chat)
         guard AXIsProcessTrusted() else { throw UIProblem("accessibility_missing") }
@@ -1544,8 +1559,24 @@ func explicitlyLive(_ payload: Reply) -> Bool {
     return CFGetTypeID(flag) == CFBooleanGetTypeID() && !flag.boolValue
 }
 
+func sendFileRequest(_ request: Reply, app: NSRunningApplication, win: Win, chat: String,
+                     confirm: Bool, cleanup: PendingClose? = nil) throws -> Reply {
+    guard !chat.isEmpty, strictText(chat) == chat, chat.utf16.count <= 256, exactWindowTitle(chat,chat),
+          !chat.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+          confirm ? request["target_token"] == nil : (request["target_token"] as? String)?.count == 64
+    else { throw UIProblem("invalid_send_request") }
+    let file = try VerifiedUpload(request)
+    let dry = !explicitlyLive(request)
+    var result = try guardedSend(app,win,chat,file.confirmation,dry:dry,confirm:confirm,cleanup:cleanup,
+                                 token:request["target_token"] as? String,file:file)
+    if dry { result["file_preflight"] = true }
+    result["file"] = file.summary
+    return result
+}
+
 func portableCommand(_ payload: Reply) throws -> Reply {
     let action = payload["action"] as? String ?? ""
+    if action == "download_file" { return try SelectedAttachment.download(payload) }
     guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
     guard let win = wechatWindows().first else { throw UIProblem("no_window") }
     if action == "status" {
@@ -1615,6 +1646,7 @@ func portableCommand(_ payload: Reply) throws -> Reply {
         result["chat"] = chat
         return result
     }
+    if action == "send_file" { return try sendFileRequest(payload,app:app,win:win,chat:chat,confirm:true) }
     if action == "send", let text = payload["text"] as? String, !text.isEmpty && text.count <= 4000 {
         return try guardedSend(app, win, chat, text, dry: !explicitlyLive(payload), confirm: true)
     }
@@ -1663,11 +1695,18 @@ func cmdSendRequest(_ request: Reply, cleanup: PendingClose? = nil) {
     do {
         guard let app = wechatApp() else { throw UIProblem("wechat_not_running") }
         guard let win = wechatWindows().first else { throw UIProblem("no_window") }
-        guard let chat = request["chat"] as? String, let text = request["text"] as? String,
-              request["target_token"] == nil || request["target_token"] is String
-        else { throw UIProblem("invalid_send_request") }
-        var result = try guardedSend(app, win, chat, text, dry: !explicitlyLive(request),
+        guard let chat = request["chat"] as? String else { throw UIProblem("invalid_send_request") }
+        var result: Reply
+        if request["action"] as? String == "send_file" {
+            result = try sendFileRequest(request,app:app,win:win,chat:chat,confirm:false,cleanup:cleanup)
+        } else {
+            guard Set(request.keys).isSubset(of:["text","target_token","chat","dry_run"]),
+                  let text = request["text"] as? String,
+                  request["target_token"] == nil || request["target_token"] is String
+            else { throw UIProblem("invalid_send_request") }
+            result = try guardedSend(app, win, chat, text, dry: !explicitlyLive(request),
                                      confirm: false, cleanup: cleanup, token: request["target_token"] as? String)
+        }
         if let cleanup = cleanup, result["submitted"] as? Bool == true,
            result["route"] as? String == "window_keyboard" {
             result["window_cleanup"] = cleanup.state
@@ -1686,6 +1725,11 @@ func cmdSendRequest(_ request: Reply, cleanup: PendingClose? = nil) {
     }
 }
 
+#if TEST_ATTACHMENTS
+do { try attachmentChecks() }
+catch let e as UIProblem { print(e.code); exit(1) }
+catch { print("offline file test failed"); exit(1) }
+#else
 // MARK: - arg parsing
 
 let args = CommandLine.arguments
@@ -1774,3 +1818,4 @@ case "send-request":
 default:
     out(["error": "unknown command \(cmd)"])
 }
+#endif
